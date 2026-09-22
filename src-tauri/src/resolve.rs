@@ -45,12 +45,14 @@ pub fn validate(tpl: &JobTemplate, values: &ParamValues) -> Result<()> {
                 Some(n) => {
                     if let Some(min) = p.options.min {
                         if n < min {
-                            problems.push(format!("`{}` は {min} 以上である必要があります", p.label));
+                            problems
+                                .push(format!("`{}` は {min} 以上である必要があります", p.label));
                         }
                     }
                     if let Some(max) = p.options.max {
                         if n > max {
-                            problems.push(format!("`{}` は {max} 以下である必要があります", p.label));
+                            problems
+                                .push(format!("`{}` は {max} 以下である必要があります", p.label));
                         }
                     }
                 }
@@ -65,10 +67,10 @@ pub fn validate(tpl: &JobTemplate, values: &ParamValues) -> Result<()> {
             }
             ParamType::FilePath | ParamType::DirPath | ParamType::ComfyInputFile => {
                 let path = util::value_to_display(raw);
-                let must_exist = p.options.must_exist.unwrap_or(matches!(
-                    p.ty,
-                    ParamType::ComfyInputFile
-                ));
+                let must_exist = p
+                    .options
+                    .must_exist
+                    .unwrap_or(matches!(p.ty, ParamType::ComfyInputFile));
                 if must_exist {
                     let pb = std::path::Path::new(&path);
                     let ok = if p.ty == ParamType::DirPath {
@@ -85,7 +87,10 @@ pub fn validate(tpl: &JobTemplate, values: &ParamValues) -> Result<()> {
                         let actual = util::extension_of(&path);
                         let ok = actual
                             .as_deref()
-                            .map(|a| exts.iter().any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(a)))
+                            .map(|a| {
+                                exts.iter()
+                                    .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(a))
+                            })
                             .unwrap_or(false);
                         if !ok {
                             problems.push(format!(
@@ -178,10 +183,11 @@ pub fn resolve(
                     .ok_or_else(|| AppError::Input(format!("`{}` が数値ではありません", p.label)))?
                     .round() as i64,
             ),
-            ParamType::Float => Value::from(
-                as_f64(&raw)
-                    .ok_or_else(|| AppError::Input(format!("`{}` が数値ではありません", p.label)))?,
-            ),
+            ParamType::Float => {
+                Value::from(as_f64(&raw).ok_or_else(|| {
+                    AppError::Input(format!("`{}` が数値ではありません", p.label))
+                })?)
+            }
             ParamType::Bool => Value::from(as_bool(&raw)),
             ParamType::Color => color_value(&util::value_to_display(&raw), p.options.format)?,
             ParamType::FilePath | ParamType::DirPath => {
@@ -230,7 +236,10 @@ fn resolve_seed(raw: &Value, options: &ParamOptions) -> i64 {
 /// 指定範囲から乱数シードを 1 つ引く。
 pub fn roll_seed(options: &ParamOptions) -> i64 {
     let a = options.min.unwrap_or(0.0).clamp(0.0, MAX_SAFE_SEED) as i64;
-    let b = options.max.unwrap_or(MAX_SAFE_SEED).clamp(0.0, MAX_SAFE_SEED) as i64;
+    let b = options
+        .max
+        .unwrap_or(MAX_SAFE_SEED)
+        .clamp(0.0, MAX_SAFE_SEED) as i64;
     let (lo, hi) = (a.min(b), a.max(b));
     if lo >= hi {
         lo
@@ -410,7 +419,10 @@ mod tests {
     fn reroll_leaves_fixed_seeds_alone() {
         let tpl = seed_template();
         let mut values = ParamValues::new();
-        values.insert("p1".into(), serde_json::json!({"mode": "fixed", "value": 7}));
+        values.insert(
+            "p1".into(),
+            serde_json::json!({"mode": "fixed", "value": 7}),
+        );
         assert_eq!(reroll_random_seeds(&tpl, &mut values), 0);
         assert_eq!(values["p1"]["value"], 7);
     }
@@ -426,7 +438,10 @@ mod tests {
         let raw = serde_json::json!({ "mode": "random" });
         for _ in 0..100 {
             let n = resolve_seed(&raw, &options);
-            assert!((0..=9_007_199_254_740_991).contains(&n), "out of range: {n}");
+            assert!(
+                (0..=9_007_199_254_740_991).contains(&n),
+                "out of range: {n}"
+            );
         }
     }
 

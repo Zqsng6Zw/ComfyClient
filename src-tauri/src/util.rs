@@ -33,7 +33,9 @@ pub fn set_by_pointer(root: &mut Value, pointer: &str, value: Value) -> Result<(
             *slot = value;
             Ok(())
         }
-        None => Err(format!("JSON Pointer `{pointer}` が基本ソース内に存在しません")),
+        None => Err(format!(
+            "JSON Pointer `{pointer}` が基本ソース内に存在しません"
+        )),
     }
 }
 

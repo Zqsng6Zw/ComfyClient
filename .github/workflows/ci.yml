@@ -1,0 +1,59 @@
+name: CI
+
+# 壊れていないことの確認だけを行う。インストーラは作らない。
+# リリースビルドは LTO 有効で時間がかかり、Windows ランナーは課金も重いため、
+# 配布物の作成はタグを打ったとき（release.yml）だけに限る。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同じブランチで新しい push があったら、走っている古いジョブは捨てる
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # Windows 専用アプリなので、ビルド対象の OS で検証する
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      # 依存クレートが 500 個近くあるため、キャッシュがないと毎回 10 分以上かかる
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: npm install
+        run: npm ci
+
+      - name: フロントエンドの型チェック
+        run: npx tsc --noEmit
+
+      - name: フロントエンドのビルド
+        run: npx vite build
+
+      - name: rustfmt
+        working-directory: src-tauri
+        run: cargo fmt --check
+
+      - name: clippy
+        working-directory: src-tauri
+        # 警告をエラーとして扱い、増えないようにする
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: テスト
+        working-directory: src-tauri
+        run: cargo test --lib

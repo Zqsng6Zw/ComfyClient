@@ -82,7 +82,9 @@ impl ComfyClient {
             return Err(AppError::Input("ComfyUI のベース URL が空です".into()));
         }
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(settings.comfyui.request_timeout_sec.max(1)))
+            .timeout(Duration::from_secs(
+                settings.comfyui.request_timeout_sec.max(1),
+            ))
             .build()?;
 
         let prefix = match settings.comfyui.api_prefix {
@@ -141,7 +143,12 @@ impl ComfyClient {
             "prompt": prompt,
             "client_id": client_id,
         });
-        let resp = self.http.post(self.url("/prompt")).json(&body).send().await?;
+        let resp = self
+            .http
+            .post(self.url("/prompt"))
+            .json(&body)
+            .send()
+            .await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
 
@@ -248,7 +255,11 @@ impl ComfyClient {
             return Ok(());
         }
         let body = serde_json::json!({ "delete": prompt_ids });
-        self.http.post(self.url("/queue")).json(&body).send().await?;
+        self.http
+            .post(self.url("/queue"))
+            .json(&body)
+            .send()
+            .await?;
         Ok(())
     }
 
@@ -269,7 +280,10 @@ impl ComfyClient {
         }
 
         // Content-Length が分かるなら、本文をダウンロードする前に弾く
-        if resp.content_length().is_some_and(|n| n as usize > max_bytes) {
+        if resp
+            .content_length()
+            .is_some_and(|n| n as usize > max_bytes)
+        {
             return Ok(None);
         }
 
@@ -304,7 +318,9 @@ impl ComfyClient {
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| AppError::Input(format!("ファイル名を取得できません: {}", path.display())))?
+            .ok_or_else(|| {
+                AppError::Input(format!("ファイル名を取得できません: {}", path.display()))
+            })?
             .to_string();
 
         let part = reqwest::multipart::Part::bytes(bytes).file_name(file_name.clone());
@@ -406,9 +422,16 @@ fn format_node_errors(body: &str) -> String {
             match errs {
                 Some(list) => {
                     for e in list {
-                        let m = e.get("message").and_then(|v| v.as_str()).unwrap_or("エラー");
+                        let m = e
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("エラー");
                         let d = e.get("details").and_then(|v| v.as_str()).unwrap_or("");
-                        parts.push(format!("ノード {node_id} ({class_type}): {m} {d}").trim_end().to_string());
+                        parts.push(
+                            format!("ノード {node_id} ({class_type}): {m} {d}")
+                                .trim_end()
+                                .to_string(),
+                        );
                     }
                 }
                 None => parts.push(format!("ノード {node_id} ({class_type}) でエラー")),

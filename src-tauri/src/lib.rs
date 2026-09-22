@@ -106,11 +106,7 @@ pub fn run() {
                 async move {
                     match state.reconnect().await {
                         Ok(_) => state.emit_connection(true, None).await,
-                        Err(e) => {
-                            state
-                                .emit_connection(false, Some(e.to_string()))
-                                .await
-                        }
+                        Err(e) => state.emit_connection(false, Some(e.to_string())).await,
                     }
                     runner::recover_on_startup(&state).await;
                 }

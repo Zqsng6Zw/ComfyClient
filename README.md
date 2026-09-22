@@ -1,5 +1,8 @@
 # ComfyClient
 
+[![CI](https://github.com/Zqsng6Zw/ComfyClient/actions/workflows/ci.yml/badge.svg)](https://github.com/Zqsng6Zw/ComfyClient/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 ComfyUI を非同期の入出力装置とみなし、ジョブの登録・実行・終了管理を行う Windows デスクトップアプリケーション。
 
 ComfyUI は多彩な逐次処理に優れる一方、ワークフロー内でのフロー制御や
@@ -154,9 +157,35 @@ npx tauri build --no-bundle   # 実行ファイルのみ
 
 ```powershell
 npx tsc --noEmit                      # フロントエンドの型チェック
+cd src-tauri; cargo fmt --check       # 整形の確認
+cd src-tauri; cargo clippy --all-targets -- -D warnings
 cd src-tauri; cargo test --lib        # バックエンドの単体テスト
-cd src-tauri; cargo clippy --all-targets
 ```
+
+## リリース
+
+`main` への push と PR で [CI](.github/workflows/ci.yml) が走り、型チェック・
+`rustfmt`・`clippy`・テストを確認する。インストーラは作らない。
+
+配布物を出すときはタグを打つ。[Release ワークフロー](.github/workflows/release.yml)
+がインストーラをビルドし、Releases に下書きとして添付する。
+
+```powershell
+# 3 ファイルの version を揃えてから
+#   package.json / src-tauri/tauri.conf.json / src-tauri/Cargo.toml
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+タグ名と 3 ファイルの `version` が食い違う場合はビルド前に失敗する。
+下書きの内容を確認してから GitHub 上で publish する。
+
+インストーラは**コード署名していない**ため、実行時に Windows SmartScreen が
+「発行元不明」の警告を出す。改ざん検知の手がかりとして SHA256 を
+`SHA256SUMS.txt` として添付している。
+
+Actions の「Run workflow」から手動実行すると、Release を作らずに
+インストーラだけをアーティファクトとして残す（リリース前の確認用）。
 
 ## 構成
 

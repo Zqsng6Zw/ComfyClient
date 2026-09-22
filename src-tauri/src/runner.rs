@@ -554,8 +554,13 @@ fn join_subfolder(subfolder: &str, name: &str) -> String {
 // ---------------------------------------------------------------------------
 
 enum WaitOutcome {
-    Success { outputs: Value },
-    Failure { kind: FailureKind, message: String },
+    Success {
+        outputs: Value,
+    },
+    Failure {
+        kind: FailureKind,
+        message: String,
+    },
     Interrupted,
     /// アプリ側からの即時停止
     Cancelled,
@@ -682,7 +687,10 @@ async fn wait_for_completion(
                     }
                     Ok(_) => {
                         if let Some(msg) = ws_error.clone() {
-                            if error_seen_at.map(|t| t.elapsed() > ERROR_SETTLE).unwrap_or(false) {
+                            if error_seen_at
+                                .map(|t| t.elapsed() > ERROR_SETTLE)
+                                .unwrap_or(false)
+                            {
                                 return WaitOutcome::Failure {
                                     kind: FailureKind::Runtime,
                                     message: msg,
@@ -761,12 +769,7 @@ async fn finalize_success(state: &Arc<AppState>, job_id: &str, outputs: Value) {
     state.emit_job(&job);
 }
 
-async fn finalize_failure(
-    state: &Arc<AppState>,
-    job_id: &str,
-    kind: FailureKind,
-    message: &str,
-) {
+async fn finalize_failure(state: &Arc<AppState>, job_id: &str, kind: FailureKind, message: &str) {
     let Ok(Some(mut job)) = state.db.get_job(job_id) else {
         return;
     };
@@ -870,7 +873,12 @@ pub async fn recover_on_startup(state: &Arc<AppState>) {
         };
 
         let Some(client) = &client else {
-            mark_unknown(state, &mut job, "ComfyUI に接続できず状態を確認できませんでした").await;
+            mark_unknown(
+                state,
+                &mut job,
+                "ComfyUI に接続できず状態を確認できませんでした",
+            )
+            .await;
             continue;
         };
 
@@ -892,7 +900,11 @@ pub async fn recover_on_startup(state: &Arc<AppState>) {
             }
             Ok(Some(_)) => {
                 // 履歴にはあるが未完了。キューに居れば監視を再開する。
-                if queue.as_ref().map(|q| q.contains(&prompt_id)).unwrap_or(false) {
+                if queue
+                    .as_ref()
+                    .map(|q| q.contains(&prompt_id))
+                    .unwrap_or(false)
+                {
                     resume.push(Inflight {
                         job_id: id.clone(),
                         prompt_id,
@@ -903,7 +915,11 @@ pub async fn recover_on_startup(state: &Arc<AppState>) {
                 }
             }
             Ok(None) => {
-                if queue.as_ref().map(|q| q.contains(&prompt_id)).unwrap_or(false) {
+                if queue
+                    .as_ref()
+                    .map(|q| q.contains(&prompt_id))
+                    .unwrap_or(false)
+                {
                     resume.push(Inflight {
                         job_id: id.clone(),
                         prompt_id,

@@ -181,9 +181,7 @@ fn round_to(v: f64, digits: u32) -> f64 {
 pub fn scan_folder(dir: &str, pattern: Option<&str>, recursive: bool) -> Result<Vec<String>> {
     let root = Path::new(dir);
     if !root.is_dir() {
-        return Err(AppError::Input(format!(
-            "フォルダが存在しません: {dir}"
-        )));
+        return Err(AppError::Input(format!("フォルダが存在しません: {dir}")));
     }
     let matcher = match pattern.map(|p| p.trim()).filter(|p| !p.is_empty()) {
         Some(p) => Some(
@@ -304,12 +302,7 @@ pub fn preview(req: &BatchRequest, tpl: &JobTemplate, limit: usize) -> Result<Ba
 /// - `{date}` 生成日 (YYYY-MM-DD)
 /// - `{<パラメータID>}` その値
 /// - `{<パラメータID>.stem}` / `.basename` パス値のファイル名部分
-pub fn format_name(
-    pattern: &str,
-    tpl: &JobTemplate,
-    values: &ParamValues,
-    index: usize,
-) -> String {
+pub fn format_name(pattern: &str, tpl: &JobTemplate, values: &ParamValues, index: usize) -> String {
     let mut out = String::with_capacity(pattern.len() + 16);
     let mut rest = pattern;
 
@@ -335,12 +328,7 @@ pub fn format_name(
     }
 }
 
-fn expand_token(
-    token: &str,
-    tpl: &JobTemplate,
-    values: &ParamValues,
-    index: usize,
-) -> String {
+fn expand_token(token: &str, tpl: &JobTemplate, values: &ParamValues, index: usize) -> String {
     let (name, spec) = match token.split_once(':') {
         Some((n, s)) => (n, Some(s)),
         None => (token, None),
@@ -412,7 +400,11 @@ fn expand_token(
 }
 
 /// プレビューで確定した内容から実際のジョブを組み立てる。
-pub fn build_jobs(req: &BatchRequest, tpl: &JobTemplate, default_max_retry: i64) -> Result<Vec<Job>> {
+pub fn build_jobs(
+    req: &BatchRequest,
+    tpl: &JobTemplate,
+    default_max_retry: i64,
+) -> Result<Vec<Job>> {
     let (sets, _) = build_value_sets(req, tpl)?;
     let pattern = req.name_pattern.as_deref().unwrap_or(DEFAULT_NAME_PATTERN);
     let now = util::now_iso();

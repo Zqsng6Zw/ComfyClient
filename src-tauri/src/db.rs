@@ -380,7 +380,10 @@ impl Db {
 
         let conn = self.lock();
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(args.iter().map(|b| b.as_ref())), row_to_job)?;
+        let rows = stmt.query_map(
+            params_from_iter(args.iter().map(|b| b.as_ref())),
+            row_to_job,
+        )?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r??);
@@ -634,7 +637,8 @@ mod tests {
     use super::*;
 
     fn temp_db() -> (Db, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("comfyclient-test-{}.sqlite3", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("comfyclient-test-{}.sqlite3", uuid::Uuid::new_v4()));
         (Db::open(&path).unwrap(), path)
     }
 
@@ -763,8 +767,10 @@ mod tests {
     /// 新しい列に対する処理を SCHEMA 側に書くと既存 DB で壊れる。
     #[test]
     fn opens_database_created_before_new_columns() {
-        let path = std::env::temp_dir()
-            .join(format!("comfyclient-legacy-{}.sqlite3", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!(
+            "comfyclient-legacy-{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
 
         // 旧スキーマ（新しい 2 列がない）でテーブルを作る
         {

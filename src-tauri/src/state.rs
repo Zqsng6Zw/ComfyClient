@@ -50,10 +50,7 @@ impl AppState {
     }
 
     pub async fn templates_dir(&self) -> PathBuf {
-        self.settings
-            .read()
-            .await
-            .templates_dir(&self.app_data_dir)
+        self.settings.read().await.templates_dir(&self.app_data_dir)
     }
 
     /// 接続済みのクライアントを返す。未接続なら接続を試みる。
@@ -100,7 +97,9 @@ impl AppState {
         *guard = None;
     }
 
-    pub async fn ws_subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<crate::comfy::ComfyEvent>> {
+    pub async fn ws_subscribe(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<crate::comfy::ComfyEvent>> {
         self.ws.lock().await.as_ref().map(|w| w.subscribe())
     }
 
