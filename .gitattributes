@@ -1,0 +1,12 @@
+# 改行コードはリポジトリ内で LF に統一し、チェックアウト時に環境へ合わせる
+* text=auto eol=lf
+
+# NSIS スクリプトは UTF-8 BOM 付きで保存している。
+# BOM がないと makensis が system ACP で読み、日本語が文字化けする。
+# git に一切改変させないため text 処理から外す。
+*.nsh -text
+
+# バイナリ（差分を取らせない）
+*.png binary
+*.ico binary
+*.icns binary
