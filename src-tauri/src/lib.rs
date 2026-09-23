@@ -3,6 +3,7 @@ pub mod comfy;
 pub mod commands;
 pub mod db;
 pub mod error;
+pub mod exchange;
 pub mod model;
 pub mod resolve;
 pub mod runner;
@@ -155,6 +156,10 @@ pub fn run() {
             commands::batch_preview,
             commands::batch_create,
             commands::scan_folder,
+            commands::inspect_import,
+            commands::export_templates,
+            commands::export_jobs,
+            commands::import_file,
             commands::fetch_preview,
             commands::open_path,
             commands::open_url,

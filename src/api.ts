@@ -7,6 +7,8 @@ import type {
   BatchPreview,
   BatchRequest,
   ConnectionStatus,
+  ImportInfo,
+  ImportOutcome,
   InputSpec,
   Job,
   JobDetail,
@@ -130,6 +132,21 @@ export const scanFolder = (
   pattern?: string,
   recursive?: boolean,
 ) => invoke<string[]>("scan_folder", { dir, pattern, recursive });
+
+// --- 書き出しと取り込み (SPEC §11) -----------------------------------------
+
+/** 取り込む前に中身だけを見て種別を調べる。読めない JSON はここで弾かれる。 */
+export const inspectImport = (path: string) =>
+  invoke<ImportInfo>("inspect_import", { path });
+/** 種別を中身から判定して取り込む。基本ソースはテンプレートとして入る。 */
+export const importFile = (path: string) =>
+  invoke<ImportOutcome>("import_file", { path });
+/** テンプレートを書き出す。1 件なら *.jobtemplate.json と同じ形になる。 */
+export const exportTemplates = (ids: string[], path: string) =>
+  invoke<number>("export_templates", { ids, path });
+/** ジョブを書き出す。作成時点のテンプレートも同じファイルに入る。 */
+export const exportJobs = (ids: string[], path: string) =>
+  invoke<number>("export_jobs", { ids, path });
 
 // --- ファイル --------------------------------------------------------------
 

@@ -276,6 +276,29 @@ export interface InputSpec {
   tooltip?: string;
 }
 
+// --- 書き出しと取り込み (SPEC §11) -----------------------------------------
+
+/** 取り込もうとしている JSON の種別。中身から判定される */
+export type ImportKind = "source" | "template" | "templates" | "jobs";
+
+export interface ImportInfo {
+  kind: ImportKind;
+  /** 表示用のファイル名 */
+  name: string;
+  templateCount: number;
+  jobCount: number;
+}
+
+export interface ImportOutcome {
+  kind: ImportKind;
+  templatesAdded: number;
+  /** 同じ内容が既にあったため飛ばした数 */
+  templatesSkipped: number;
+  jobsAdded: number;
+  /** 追加したテンプレートの ID */
+  templateIds: string[];
+}
+
 export interface AppPaths {
   appDataDir: string;
   templatesDir: string;

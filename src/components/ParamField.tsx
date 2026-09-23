@@ -62,21 +62,29 @@ export function ParamInput({ def, value, onChange, disabled }: Props) {
         </label>
       );
 
-    case "enum":
+    case "enum": {
+      // 選択肢は環境依存なので書き出しに含めない (SPEC §11.2)。取り込んだ直後や
+      // モデルを入れ替えたあとは、いま入っている値が選択肢に無いことがある。
+      // 候補に足しておかないと、開いただけで値が消えたように見えてしまう。
+      const current = str(value);
+      const choices = o.choices ?? [];
+      const list =
+        current && !choices.includes(current) ? [current, ...choices] : choices;
       return (
         <select
-          value={str(value)}
+          value={current}
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
         >
           <option value="">（未選択）</option>
-          {(o.choices ?? []).map((c) => (
+          {list.map((c) => (
             <option key={c} value={c}>
               {c}
             </option>
           ))}
         </select>
       );
+    }
 
     case "int":
     case "float":

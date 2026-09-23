@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import * as api from "./api";
+import { registerDropTarget } from "./dragdrop";
 import { STATE_LABELS } from "./format";
 import BatchDialog from "./components/BatchDialog";
 import JobDetail from "./components/JobDetail";
@@ -31,6 +32,22 @@ export default function App() {
 }
 
 const ALL_STATES: JobState[] = ["pending", "running", "completed", "unknown"];
+
+const JSON_FILTER = [{ name: "JSON", extensions: ["json"] }];
+
+/** 保存ダイアログに出す既定のファイル名。使えない文字を落とす。 */
+function safeFileName(s: string): string {
+  return s.replace(/[\\/:*?"<>|]/g, "_").trim() || "export";
+}
+
+/** 書き出しファイル名に入れる時刻。`YYYYmmdd-HHMMSS` */
+function fileStamp(d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}` +
+    `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+  );
+}
 
 function Shell() {
   const toast = useToast();
@@ -195,15 +212,120 @@ function Shell() {
     }
   };
 
-  const importTemplate = async () => {
-    const picked = await open({
-      multiple: false,
-      filters: [{ name: "ComfyUI Export (API)", extensions: ["json"] }],
+  // --- 書き出しと取り込み (SPEC §11) ---------------------------------------
+
+  /**
+   * JSON を取り込む。種別はコア側が中身から判定するので、
+   * 呼び出し側（ボタン／Drag & Drop）はどれが来るかを気にしなくてよい。
+   */
+  const importPaths = useCallback(
+    async (paths: string[]) => {
+      const files = paths.filter((p) => p.toLowerCase().endsWith(".json"));
+      if (files.length === 0) {
+        toast.error("取り込めるのは JSON ファイルだけです");
+        return;
+      }
+
+      // 基本ソースは、パラメータを切り出すまでテンプレートとして使えない。
+      // 1 つだけ渡されたならそのまま編集画面へ送る。複数のときは編集画面を
+      // 出しようがないので、パラメータなしのテンプレートとして入れるに留める。
+      if (files.length === 1) {
+        try {
+          const info = await api.inspectImport(files[0]);
+          if (info.kind === "source") {
+            setDialog({
+              kind: "editTemplate",
+              draft: await api.importWorkflow(files[0]),
+            });
+            return;
+          }
+        } catch (e) {
+          toast.error(api.errText(e));
+          return;
+        }
+      }
+
+      let added = 0;
+      let skipped = 0;
+      let jobs = 0;
+      let lastTemplateId: string | null = null;
+      const errors: string[] = [];
+
+      for (const file of files) {
+        try {
+          const r = await api.importFile(file);
+          added += r.templatesAdded;
+          skipped += r.templatesSkipped;
+          jobs += r.jobsAdded;
+          if (r.templateIds.length > 0) {
+            lastTemplateId = r.templateIds[r.templateIds.length - 1];
+          }
+        } catch (e) {
+          errors.push(`${file.split(/[\\/]/).pop()}: ${api.errText(e)}`);
+        }
+      }
+
+      await reloadTemplates();
+      await reloadRef.current();
+      if (lastTemplateId) setSelectedTemplate(lastTemplateId);
+
+      const done = [
+        added > 0 ? `テンプレート ${added} 件` : "",
+        jobs > 0 ? `ジョブ ${jobs} 件` : "",
+      ].filter(Boolean);
+      if (done.length > 0) {
+        const note = skipped > 0 ? `（同じもの ${skipped} 件は飛ばしました）` : "";
+        toast.success(`${done.join(" / ")}を取り込みました${note}`);
+      } else if (errors.length === 0) {
+        toast.warn(`既に同じものがあるため取り込みませんでした（${skipped} 件）`);
+      }
+      for (const msg of errors) toast.error(msg);
+    },
+    [reloadTemplates, toast],
+  );
+
+  const importViaDialog = async () => {
+    const picked = await open({ multiple: true, filters: JSON_FILTER });
+    const paths = Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
+    if (paths.length > 0) await importPaths(paths);
+  };
+
+  // ウィンドウへのドロップを取り込みに回す。
+  // パラメータ欄のドロップ (SPEC §5.3) は各欄が自分で受けるのでここには来ない。
+  // ダイアログは .main の外にあるため、表示中のドロップでは取り込みが走らない。
+  const mainRef = useRef<HTMLDivElement>(null);
+  const importRef = useRef(importPaths);
+  importRef.current = importPaths;
+  useEffect(() => {
+    const el = mainRef.current;
+    if (!el) return;
+    return registerDropTarget(el, (paths) => void importRef.current(paths));
+  }, []);
+
+  const exportTemplate = async (t: TemplateSummary) => {
+    const path = await save({
+      defaultPath: `${safeFileName(t.name)}.jobtemplate.json`,
+      filters: JSON_FILTER,
     });
-    if (typeof picked !== "string") return;
+    if (!path) return;
     try {
-      const draft = await api.importWorkflow(picked);
-      setDialog({ kind: "editTemplate", draft });
+      await api.exportTemplates([t.id], path);
+      toast.success(`「${t.name}」を書き出しました`);
+    } catch (e) {
+      toast.error(api.errText(e));
+    }
+  };
+
+  const exportSelectedJobs = async () => {
+    if (selectedIds.length === 0) return;
+    const path = await save({
+      defaultPath: `jobs-${fileStamp()}.jobs.json`,
+      filters: JSON_FILTER,
+    });
+    if (!path) return;
+    try {
+      const n = await api.exportJobs(selectedIds, path);
+      toast.success(`${n} 件のジョブを書き出しました`);
     } catch (e) {
       toast.error(api.errText(e));
     }
@@ -312,13 +434,17 @@ function Shell() {
 
   return (
     <div className="app">
-      <div className="main">
+      <div className="main" ref={mainRef}>
         {/* --- テンプレート一覧 --- */}
         <div className="pane">
           <div className="pane-header">
             テンプレート
             <span className="spacer" />
-            <button className="ghost" onClick={importTemplate} title="Export (API) の JSON を取り込む">
+            <button
+              className="ghost"
+              onClick={() => void importViaDialog()}
+              title="JSON を取り込む（Export (API) / ジョブテンプレート / 書き出しファイル）"
+            >
               ＋
             </button>
             <button className="ghost" onClick={() => void reloadTemplates()} title="再読み込み">
@@ -331,6 +457,8 @@ function Shell() {
                 テンプレートがありません。
                 <br />
                 ＋ から ComfyUI の Export (API) JSON を取り込んでください。
+                <br />
+                JSON をこのウィンドウに落としても取り込めます。
               </div>
             )}
             {templates.map((t) => (
@@ -370,6 +498,13 @@ function Shell() {
                     </button>
                     <button className="ghost" onClick={() => copyTemplate(t.id)}>
                       複製
+                    </button>
+                    <button
+                      className="ghost"
+                      onClick={() => void exportTemplate(t)}
+                      title="JSON に書き出す。そのまま取り込み直せます"
+                    >
+                      書き出し
                     </button>
                     <button className="ghost danger" onClick={() => removeTemplate(t.id, t.name)}>
                       削除
@@ -535,6 +670,22 @@ function Shell() {
           title="ごみ箱へ移します。取り消せます"
         >
           削除
+        </button>
+
+        <span style={{ width: 8 }} />
+
+        <button
+          disabled={selected.size === 0}
+          onClick={() => void exportSelectedJobs()}
+          title="選択したジョブを JSON に書き出します（作成時点のテンプレートも含む）"
+        >
+          書き出し
+        </button>
+        <button
+          onClick={() => void importViaDialog()}
+          title="JSON を取り込む（Export (API) / ジョブテンプレート / 書き出しファイル）"
+        >
+          取り込み
         </button>
         <button onClick={() => setDialog({ kind: "settings" })}>設定</button>
       </div>

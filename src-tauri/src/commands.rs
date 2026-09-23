@@ -5,6 +5,7 @@
 
 use crate::batch::{self, BatchPreview, BatchRequest};
 use crate::error::{AppError, Result};
+use crate::exchange::{self, ImportOutcome, Incoming};
 use crate::model::*;
 use crate::runner;
 use crate::settings::{self, Settings};
@@ -828,6 +829,153 @@ pub async fn scan_folder(
     recursive: Option<bool>,
 ) -> Result<Vec<String>> {
     batch::scan_folder(&dir, pattern.as_deref(), recursive.unwrap_or(false))
+}
+
+// ---------------------------------------------------------------------------
+// 書き出しと取り込み (SPEC §11)
+// ---------------------------------------------------------------------------
+
+/// 取り込む前に中身だけを見て種別を答える。
+///
+/// フロントエンドは基本ソースのときだけテンプレート編集画面を開くため、
+/// 実際に取り込む前に種別を知る必要がある。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportInfo {
+    /// `source` / `template` / `templates` / `jobs`
+    pub kind: String,
+    /// 表示用のファイル名
+    pub name: String,
+    pub template_count: usize,
+    pub job_count: usize,
+}
+
+#[tauri::command]
+pub async fn inspect_import(path: String) -> Result<ImportInfo> {
+    let incoming = exchange::read_file(std::path::Path::new(&path))?;
+    Ok(ImportInfo {
+        kind: incoming.kind().to_string(),
+        name: util::file_name(&path),
+        template_count: incoming.template_count(),
+        job_count: incoming.job_count(),
+    })
+}
+
+/// テンプレートを書き出す。
+///
+/// 1 件なら `*.jobtemplate.json` と同じ形にする。テンプレートフォルダに
+/// 置かれているファイルと区別する理由がなく、そのまま取り込み直せるため。
+#[tauri::command]
+pub async fn export_templates(state: St<'_>, ids: Vec<String>, path: String) -> Result<usize> {
+    if ids.is_empty() {
+        return Err(AppError::Input("書き出すテンプレートがありません".into()));
+    }
+    let dir = state.templates_dir().await;
+    let mut templates = Vec::with_capacity(ids.len());
+    for id in &ids {
+        templates.push(template::load_by_id(&dir, id)?);
+    }
+
+    let out = std::path::Path::new(&path);
+    if let [only] = templates.as_slice() {
+        exchange::write_json(out, &exchange::for_export(only))?;
+    } else {
+        exchange::write_json(out, &exchange::templates_bundle(templates.clone()))?;
+    }
+    Ok(templates.len())
+}
+
+/// ジョブを書き出す。作成時点のテンプレート (SPEC §4.3) も同じファイルに入れる。
+#[tauri::command]
+pub async fn export_jobs(state: St<'_>, ids: Vec<String>, path: String) -> Result<usize> {
+    if ids.is_empty() {
+        return Err(AppError::Input("書き出すジョブがありません".into()));
+    }
+    let mut jobs = Vec::with_capacity(ids.len());
+    let mut templates: Vec<JobTemplate> = Vec::new();
+
+    // 呼び出し側が並べた順で書き出す
+    for id in &ids {
+        let job = state
+            .db
+            .get_job(id)?
+            .ok_or_else(|| AppError::NotFound(format!("ジョブ {id}")))?;
+        let snapshot = state.db.get_template_snapshot(id)?;
+        jobs.push(exchange::to_exported_job(&job, &snapshot));
+        // テンプレートを編集していると、同じ ID でも版の違うものが混ざる
+        if !templates
+            .iter()
+            .any(|t| t.id == snapshot.id && t.updated_at == snapshot.updated_at)
+        {
+            templates.push(snapshot);
+        }
+    }
+
+    let n = jobs.len();
+    exchange::write_json(
+        std::path::Path::new(&path),
+        &exchange::jobs_bundle(jobs, templates),
+    )?;
+    Ok(n)
+}
+
+/// JSON を取り込む。種別は中身から判定する。
+///
+/// 基本ソースはパラメータ未設定のテンプレートとして入る。1 件だけ選んだ場合に
+/// 編集画面を開くかどうかはフロントエンドの判断に任せる。
+#[tauri::command]
+pub async fn import_file(state: St<'_>, path: String) -> Result<ImportOutcome> {
+    let incoming = exchange::read_file(std::path::Path::new(&path))?;
+    let dir = state.templates_dir().await;
+    let kind = incoming.kind().to_string();
+
+    let mut outcome = ImportOutcome {
+        kind: kind.clone(),
+        ..Default::default()
+    };
+
+    let (templates, bundle_jobs) = match incoming {
+        Incoming::Source(source) => (
+            vec![template::from_source(&util::file_stem(&path), source)?],
+            None,
+        ),
+        Incoming::Template(tpl) => (vec![*tpl], None),
+        Incoming::Bundle(b) => {
+            let b = *b;
+            if b.kind == exchange::KIND_JOBS {
+                (Vec::new(), Some(b))
+            } else {
+                (b.templates, None)
+            }
+        }
+    };
+
+    if !templates.is_empty() {
+        let (added, skipped) = exchange::install_templates(&dir, &templates)?;
+        outcome.templates_added = added.len();
+        outcome.templates_skipped = skipped;
+        outcome.template_ids = added;
+    }
+
+    if let Some(bundle) = bundle_jobs {
+        let settings = state.settings_snapshot().await;
+        let rows = exchange::jobs_from_bundle(&bundle, settings.retry.max_retry)?;
+
+        // ジョブだけ入れてもテンプレートを辿れないと詰むので、足りない分を補う
+        let missing = exchange::missing_templates(&dir, &rows);
+        if !missing.is_empty() {
+            let (added, skipped) = exchange::install_templates(&dir, &missing)?;
+            outcome.templates_added += added.len();
+            outcome.templates_skipped += skipped;
+            outcome.template_ids.extend(added);
+        }
+
+        outcome.jobs_added = rows.len();
+        state.db.insert_jobs(&rows)?;
+        state.emit_jobs_invalidated();
+    }
+
+    Ok(outcome)
 }
 
 // ---------------------------------------------------------------------------
