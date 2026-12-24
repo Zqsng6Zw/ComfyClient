@@ -788,6 +788,7 @@ pub async fn stop_run(state: St<'_>, immediate: bool) -> Result<()> {
 #[tauri::command]
 pub async fn interrupt_current(state: St<'_>) -> Result<()> {
     let client = state.client().await?;
+    state.runner.request_interrupt();
     client.interrupt().await
 }
 

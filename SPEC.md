@@ -141,6 +141,19 @@ WebSocket が切断された場合は指数バックオフで再接続を試み�
 
 `validation` をリトライ対象から外すのは、パス誤記や設定ミスのジョブを無意味に N 回投入することを防ぐため。
 
+ComfyUI は失敗と中断を `status.completed == false` かつ `status_str == "error"` で履歴に残す。`completed` だけを見ると、WebSocket のイベントを取りこぼしたときに終了を検知できない。中断は `messages` の `execution_interrupted` で失敗と区別する。
+
+### 3.5 自分自身を再投入するワークフロー（VHS Meta Batch Manager）
+
+Video Helper Suite の Meta Batch Manager は、長い動画を分割して処理するため、**反復のたびに同じワークフローを新しい `prompt_id` で再投入する**。各反復は ComfyUI から見れば独立した成功であり、最初の `prompt_id` だけを見ていると 1 回目の反復で完了と誤判定する。
+
+- **途中の反復の判別**：最後以外の反復では、`VHS_VideoCombine` の出力が `{"unfinished_batch": [true]}` になる。`status_str == "success"` でもこれがあればジョブは継続中とみなす
+- **次の反復の特定**：再投入では `extra_data` がそのまま引き継がれる。`VHS_BatchManager` を含むジョブは投入時に `extra_data.comfyclient_run` に目印を付け、`/queue` と `/history` から同じ目印を持つものを探す。順序はキュー番号の絶対値で決まる。プロンプトはキューから履歴へ移るため、必ず `/queue` を先に読む
+- **目印**：ジョブ ID・`started_at`・`attempt` から作る。保存済みの値だけで決まるので、ツールを再起動しても追跡を再開できる
+- **記録**：監視対象が移るたびに `prompt_id` を更新する。`started_at` は最初の投入時刻のまま、`outputs` は最後の反復のものを保存するため、`duration_ms` は全反復を通した時間になる
+- **打ち切り**：失敗・中断・停止の時点で次の反復が再投入済みのことがある。同じ目印のものをキューから取り消し、実行中なら中断して、消えたことを確認する
+- **次の反復が見つからない場合**：成功にはせず、`unknown` の失敗とする（起動時の復元では「要確認」）
+
 ---
 
 ## 4. データモデル
@@ -475,7 +488,8 @@ stateDiagram-v2
 
 1. `prompt_id` が未記録 → 投入前に終了したとみなし `pending` に戻す
 2. `GET /history/{prompt_id}` を照会
-   - `status.completed == true` → `status_str` に従い `completed` / `success` または `failure` として確定
+   - 終了している（§3.4）→ `status_str` に従い `completed` / `success` または `failure` として確定。中断なら `pending` に戻す
+   - Meta Batch の途中の反復 → 次の反復があれば監視を再開、なければ `unknown`（§3.5）
    - 履歴に存在するが未完了 → `GET /queue` を確認。`queue_running` / `queue_pending` に居れば `running` のまま監視を再開
 3. 履歴にもキューにも存在しない → **`unknown`（要確認）** とする
 

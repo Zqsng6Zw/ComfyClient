@@ -6,6 +6,14 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
 
+/// `extra_data` に載せる目印のキー。
+///
+/// VHS の Meta Batch Manager は反復のたびに新しい `prompt_id` で自分を再投入するが、
+/// `extra_data` はそのまま引き継ぐ。これを使って同じ実行の続きを見つける (SPEC §3.5)。
+const RUN_TAG_KEY: &str = "comfyclient_run";
+/// 続きを探すときに見る履歴の件数。全件だとワークフロー込みで巨大になりうる。
+const SUCCESSOR_HISTORY_ITEMS: u32 = 64;
+
 #[derive(Clone)]
 pub struct ComfyClient {
     http: reqwest::Client,
@@ -21,9 +29,54 @@ pub struct HistoryEntry {
     pub status_str: Option<String>,
     pub messages: Value,
     pub outputs: Value,
+    /// ComfyUI のキュー番号。再投入されるたびに絶対値が大きくなる。
+    pub number: f64,
 }
 
 impl HistoryEntry {
+    fn from_json(entry: &Value) -> Self {
+        let status = entry.get("status").cloned().unwrap_or(Value::Null);
+        HistoryEntry {
+            completed: status
+                .get("completed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            status_str: status
+                .get("status_str")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            messages: status.get("messages").cloned().unwrap_or(Value::Null),
+            outputs: entry.get("outputs").cloned().unwrap_or(Value::Null),
+            number: entry
+                .pointer("/prompt/0")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+        }
+    }
+
+    /// 実行が終わっているか。ComfyUI は失敗・中断を `completed: false` かつ
+    /// `status_str: "error"` で記録するので、`completed` だけでは判定できない。
+    pub fn is_finished(&self) -> bool {
+        self.completed || self.status_str.as_deref() == Some("error")
+    }
+
+    pub fn is_interrupted(&self) -> bool {
+        self.messages.as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|m| m.get(0).and_then(|k| k.as_str()) == Some("execution_interrupted"))
+        })
+    }
+
+    /// Meta Batch の途中の反復か。VHS_VideoCombine は最後の反復以外で
+    /// 動画の代わりに `{"unfinished_batch": [true]}` を返す (SPEC §3.5)。
+    pub fn has_unfinished_batch(&self) -> bool {
+        self.outputs.as_object().is_some_and(|nodes| {
+            nodes
+                .values()
+                .any(|o| o.pointer("/unfinished_batch/0") == Some(&Value::Bool(true)))
+        })
+    }
+
     pub fn is_success(&self) -> bool {
         self.status_str.as_deref() == Some("success")
     }
@@ -62,15 +115,60 @@ impl HistoryEntry {
     }
 }
 
+/// キューまたは履歴に載っているプロンプトの見出し。
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedPrompt {
+    pub prompt_id: String,
+    pub number: f64,
+    pub run_tag: Option<String>,
+}
+
+impl QueuedPrompt {
+    /// `[number, prompt_id, prompt, extra_data, outputs]` という配列を読む。
+    fn from_row(row: &Value) -> Option<Self> {
+        Some(QueuedPrompt {
+            prompt_id: row.get(1)?.as_str()?.to_string(),
+            number: row.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0),
+            run_tag: row
+                .get(3)
+                .and_then(|e| e.get(RUN_TAG_KEY))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        })
+    }
+
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.run_tag.as_deref() == Some(tag)
+    }
+}
+
+/// 同じ実行に属するもののうち、`after` の直後に投入されたものを選ぶ。
+///
+/// VHS は `-server.number` で再投入し、そのたびに `server.number` を増やす。
+/// したがって絶対値が投入順になる。
+fn pick_successor(
+    after: f64,
+    tag: &str,
+    candidates: impl Iterator<Item = QueuedPrompt>,
+) -> Option<String> {
+    candidates
+        .filter(|c| c.has_tag(tag) && c.number.abs() > after.abs())
+        .min_by(|a, b| a.number.abs().total_cmp(&b.number.abs()))
+        .map(|c| c.prompt_id)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct QueueSnapshot {
-    pub running: Vec<String>,
-    pub pending: Vec<String>,
+    pub running: Vec<QueuedPrompt>,
+    pub pending: Vec<QueuedPrompt>,
 }
 
 impl QueueSnapshot {
     pub fn contains(&self, prompt_id: &str) -> bool {
-        self.running.iter().any(|p| p == prompt_id) || self.pending.iter().any(|p| p == prompt_id)
+        self.running
+            .iter()
+            .chain(&self.pending)
+            .any(|p| p.prompt_id == prompt_id)
     }
 }
 
@@ -138,11 +236,21 @@ impl ComfyClient {
     ///
     /// HTTP 400 と非空の `node_errors` はいずれも `Validation` として返す。
     /// 呼び出し側はこれをリトライ対象外として扱う。
-    pub async fn queue_prompt(&self, prompt: &Value, client_id: &str) -> Result<String> {
-        let body = serde_json::json!({
+    ///
+    /// `run_tag` は再投入された続きを見つけるための目印 (SPEC §3.5)。
+    pub async fn queue_prompt(
+        &self,
+        prompt: &Value,
+        client_id: &str,
+        run_tag: Option<&str>,
+    ) -> Result<String> {
+        let mut body = serde_json::json!({
             "prompt": prompt,
             "client_id": client_id,
         });
+        if let Some(tag) = run_tag {
+            body["extra_data"] = serde_json::json!({ RUN_TAG_KEY: tag });
+        }
         let resp = self
             .http
             .post(self.url("/prompt"))
@@ -197,19 +305,44 @@ impl ComfyClient {
         let Some(entry) = json.get(prompt_id) else {
             return Ok(None);
         };
-        let status = entry.get("status").cloned().unwrap_or(Value::Null);
-        Ok(Some(HistoryEntry {
-            completed: status
-                .get("completed")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            status_str: status
-                .get("status_str")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            messages: status.get("messages").cloned().unwrap_or(Value::Null),
-            outputs: entry.get("outputs").cloned().unwrap_or(Value::Null),
-        }))
+        Ok(Some(HistoryEntry::from_json(entry)))
+    }
+
+    /// 終わった反復 `entry` の次に投入されたプロンプトを探す (SPEC §3.5)。
+    ///
+    /// 反復が短いとポーリングの間に次も終わっていることがあるため、履歴も見る。
+    /// プロンプトはキューから履歴へ移るので、必ずキューを先に読む
+    /// （逆順だと、読む間に移ったものをどちらでも見落とす）。
+    pub async fn find_successor(&self, entry: &HistoryEntry, tag: &str) -> Result<Option<String>> {
+        let queue = self.queue().await?;
+
+        let resp = self
+            .http
+            .get(self.url(&format!("/history?max_items={SUCCESSOR_HISTORY_ITEMS}")))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::Connection(format!(
+                "GET /history が {} を返しました",
+                resp.status()
+            )));
+        }
+        let json: Value = resp.json().await?;
+        let history = json
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter_map(|e| e.get("prompt").and_then(QueuedPrompt::from_row));
+
+        Ok(pick_successor(
+            entry.number,
+            tag,
+            queue
+                .running
+                .into_iter()
+                .chain(queue.pending)
+                .chain(history),
+        ))
     }
 
     pub async fn queue(&self) -> Result<QueueSnapshot> {
@@ -222,8 +355,8 @@ impl ComfyClient {
         }
         let json: Value = resp.json().await?;
         Ok(QueueSnapshot {
-            running: extract_prompt_ids(json.get("queue_running")),
-            pending: extract_prompt_ids(json.get("queue_pending")),
+            running: extract_rows(json.get("queue_running")),
+            pending: extract_rows(json.get("queue_pending")),
         })
     }
 
@@ -246,6 +379,17 @@ impl ComfyClient {
                 resp.status()
             )));
         }
+        Ok(())
+    }
+
+    /// 指定したプロンプトだけを中断する。`prompt_id` を解さない古い ComfyUI では
+    /// 全体の中断になるので、それが実行中だと確かめてから呼ぶこと。
+    pub async fn interrupt_prompt(&self, prompt_id: &str) -> Result<()> {
+        self.http
+            .post(self.url("/interrupt"))
+            .json(&serde_json::json!({ "prompt_id": prompt_id }))
+            .send()
+            .await?;
         Ok(())
     }
 
@@ -374,20 +518,9 @@ async fn probe_prefix(http: &reqwest::Client, base_url: &str) -> Result<String> 
     )))
 }
 
-/// `queue_running` / `queue_pending` の要素は `[number, prompt_id, prompt, extra, outputs]`
-/// という配列なので、2 番目の要素だけを取り出す。
-fn extract_prompt_ids(v: Option<&Value>) -> Vec<String> {
+fn extract_rows(v: Option<&Value>) -> Vec<QueuedPrompt> {
     v.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    item.as_array()
-                        .and_then(|a| a.get(1))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                })
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(QueuedPrompt::from_row).collect())
         .unwrap_or_default()
 }
 
@@ -476,7 +609,109 @@ mod tests {
     #[test]
     fn extracts_prompt_ids_from_queue_rows() {
         let v = serde_json::json!([[0, "abc", {}, {}, []], [1, "def", {}, {}, []]]);
-        assert_eq!(extract_prompt_ids(Some(&v)), vec!["abc", "def"]);
+        let ids: Vec<_> = extract_rows(Some(&v))
+            .into_iter()
+            .map(|p| p.prompt_id)
+            .collect();
+        assert_eq!(ids, vec!["abc", "def"]);
+    }
+
+    fn entry(status: Value, outputs: Value) -> HistoryEntry {
+        HistoryEntry::from_json(&serde_json::json!({
+            "prompt": [5, "p", {}, {}, []], "status": status, "outputs": outputs,
+        }))
+    }
+
+    #[test]
+    fn detects_unfinished_meta_batch() {
+        let ok = serde_json::json!({"status_str": "success", "completed": true, "messages": []});
+        let mid = entry(
+            ok.clone(),
+            serde_json::json!({"3": {"unfinished_batch": [true]}}),
+        );
+        assert!(mid.is_success() && mid.has_unfinished_batch());
+        let last = entry(
+            ok,
+            serde_json::json!({"3": {"gifs": [{"filename": "a.mp4"}]}}),
+        );
+        assert!(!last.has_unfinished_batch());
+    }
+
+    /// ComfyUI は失敗も中断も `completed: false` で記録する。
+    #[test]
+    fn errors_count_as_finished() {
+        let e = entry(
+            serde_json::json!({"status_str": "error", "completed": false,
+                "messages": [["execution_interrupted", {}]]}),
+            serde_json::json!({}),
+        );
+        assert!(e.is_finished() && !e.is_success() && e.is_interrupted());
+    }
+
+    fn row(number: i64, id: &str, tag: &str) -> Value {
+        serde_json::json!([number, id, {}, {"client_id": "c", RUN_TAG_KEY: tag}, []])
+    }
+
+    #[test]
+    fn successor_is_the_next_of_the_same_run() {
+        let rows = serde_json::json!([
+            row(-8, "third", "a"),
+            row(5, "first", "a"),
+            row(-7, "second", "a"),
+            row(-6, "other", "b"),
+            [6, "untagged", {}, {}, []],
+        ]);
+        let pick = |n: f64| pick_successor(n, "a", extract_rows(Some(&rows)).into_iter());
+        assert_eq!(pick(5.0).as_deref(), Some("second"));
+        assert_eq!(pick(-7.0).as_deref(), Some("third"));
+        assert_eq!(pick(-8.0), None);
+    }
+
+    /// 次の反復がキューにいても、既に履歴へ移っていても見つけられる。
+    #[tokio::test]
+    async fn finds_successor_over_http() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut s = stream.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if req.starts_with("GET /queue ") {
+                    serde_json::json!({
+                        "queue_running": [row(-7, "third", "a")], "queue_pending": []})
+                } else if req.starts_with("GET /history?max_items=") {
+                    serde_json::json!({
+                        "first": {"prompt": row(5, "first", "a")},
+                        "second": {"prompt": row(-6, "second", "a")}})
+                } else {
+                    panic!("unexpected request: {req}")
+                }
+                .to_string();
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let c = ComfyClient {
+            http: reqwest::Client::new(),
+            base_url: format!("http://{addr}"),
+            prefix: String::new(),
+        };
+        let mut cur = entry(Value::Null, Value::Null);
+        let next = c.find_successor(&cur, "a").await.unwrap();
+        assert_eq!(next.as_deref(), Some("second"));
+        cur.number = -6.0;
+        let next = c.find_successor(&cur, "a").await.unwrap();
+        assert_eq!(next.as_deref(), Some("third"));
+        cur.number = -7.0;
+        assert_eq!(c.find_successor(&cur, "a").await.unwrap(), None);
     }
 
     #[test]

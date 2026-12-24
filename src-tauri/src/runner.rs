@@ -23,6 +23,8 @@ const MAX_CONSECUTIVE_HTTP_ERRORS: u32 = 5;
 const MISSING_GRACE: Duration = Duration::from_secs(15);
 /// WS で実行エラーを受けてから履歴の更新を待つ猶予。
 const ERROR_SETTLE: Duration = Duration::from_secs(5);
+/// 打ち切った Meta Batch が ComfyUI から消えるのを待つ上限。
+const ABANDON_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
 // Runner（フロントエンドから触る側）
@@ -42,6 +44,8 @@ struct Inner {
     running: AtomicBool,
     stopping: AtomicBool,
     cancelled: AtomicBool,
+    /// 実行中ジョブの中断要求。Meta Batch の反復の切れ目で効かせるために覚えておく。
+    interrupt_requested: AtomicBool,
     cancel_notify: Notify,
 }
 
@@ -50,6 +54,38 @@ pub struct Inflight {
     pub job_id: String,
     pub prompt_id: String,
     pub attempt: i64,
+    /// Meta Batch を含むジョブだけが持つ、反復をまたいで不変の目印 (SPEC §3.5)
+    pub run_tag: Option<String>,
+}
+
+impl Inflight {
+    fn new(job: &Job, prompt_id: String) -> Self {
+        Inflight {
+            job_id: job.id.clone(),
+            prompt_id,
+            attempt: job.attempt,
+            run_tag: run_tag(job),
+        }
+    }
+}
+
+/// 自分自身を再投入するワークフロー（VHS の Meta Batch Manager）なら目印を返す。
+///
+/// 保存済みの項目だけから決まるので、アプリを再起動しても同じ値になる。
+/// 再実行では `started_at` が、リトライでは `attempt` が変わるので、
+/// 以前の実行の残骸とは混ざらない。
+fn run_tag(job: &Job) -> Option<String> {
+    let requeues = job
+        .resolved_prompt
+        .as_ref()?
+        .as_object()?
+        .values()
+        .any(|n| n.get("class_type").and_then(|c| c.as_str()) == Some("VHS_BatchManager"));
+    if !requeues {
+        return None;
+    }
+    let started_at = job.started_at.as_deref()?;
+    Some(format!("{}/{started_at}/{}", job.id, job.attempt))
 }
 
 impl Runner {
@@ -64,6 +100,7 @@ impl Runner {
                 running: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
                 cancelled: AtomicBool::new(false),
+                interrupt_requested: AtomicBool::new(false),
                 cancel_notify: Notify::new(),
             }),
         };
@@ -118,6 +155,11 @@ impl Runner {
         self.inner.cancelled.store(true, Ordering::SeqCst);
         self.inner.queue.lock().unwrap().clear();
         self.inner.cancel_notify.notify_waiters();
+    }
+
+    /// 実行中の 1 ジョブの中断を要求する (SPEC §6.6)
+    pub fn request_interrupt(&self) {
+        self.inner.interrupt_requested.store(true, Ordering::SeqCst);
     }
 
     pub fn remove_from_queue(&self, ids: &[String]) {
@@ -212,11 +254,7 @@ async fn run_batch(state: &Arc<AppState>) {
             sync_active(state, &inflight, Some(&job_id));
 
             match submit(state, &job_id, 0, &settings).await {
-                Ok(prompt_id) => inflight.push_back(Inflight {
-                    job_id,
-                    prompt_id,
-                    attempt: 0,
-                }),
+                Ok(inf) => inflight.push_back(inf),
                 Err((kind, msg)) => {
                     if kind.is_retryable() {
                         // 投入時点の接続エラー。バックオフして同じジョブを再試行する。
@@ -246,7 +284,11 @@ async fn run_batch(state: &Arc<AppState>) {
         sync_active(state, &inflight, Some(&front.job_id));
 
         let failed = loop {
-            match wait_for_completion(state, &front, &settings).await {
+            let outcome = wait_for_completion(state, &mut front, &settings).await;
+            if !matches!(outcome, WaitOutcome::Success { .. }) {
+                abandon_run(state, &front).await;
+            }
+            match outcome {
                 WaitOutcome::Success { outputs } => {
                     finalize_success(state, &front.job_id, outputs).await;
                     break false;
@@ -340,6 +382,57 @@ async fn cancel_inflight(state: &Arc<AppState>, inflight: &mut VecDeque<Inflight
     }
 }
 
+/// 打ち切った Meta Batch の続きを ComfyUI に残さない (SPEC §3.5)。
+///
+/// 中断や失敗の時点で次の反復が再投入済みのことがあり、放っておくと勝手に走り続ける。
+/// 実行中のものが止まる直前に再投入することもあるので、消えたのを見届ける。
+async fn abandon_run(state: &Arc<AppState>, inflight: &Inflight) {
+    let Some(tag) = inflight.run_tag.as_deref() else {
+        return;
+    };
+    let Ok(client) = state.client().await else {
+        return;
+    };
+    let deadline = Instant::now() + ABANDON_TIMEOUT;
+    loop {
+        let queue = match client.queue().await {
+            Ok(q) => q,
+            Err(e) => {
+                log::warn!("Meta Batch の続きを確認できません: {e}");
+                return;
+            }
+        };
+        let running = queue.running.iter().find(|p| p.has_tag(tag));
+        let pending: Vec<String> = queue
+            .pending
+            .iter()
+            .filter(|p| p.has_tag(tag))
+            .map(|p| p.prompt_id.clone())
+            .collect();
+        if running.is_none() && pending.is_empty() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            state.log(
+                Some(&inflight.job_id),
+                inflight.attempt,
+                "warn",
+                "Meta Batch の続きを止めきれませんでした。ComfyUI のキューを確認してください。",
+            );
+            return;
+        }
+        if let Err(e) = client.delete_from_queue(&pending).await {
+            log::warn!("Meta Batch の続きの取り消しに失敗: {e}");
+        }
+        if let Some(p) = running {
+            if let Err(e) = client.interrupt_prompt(&p.prompt_id).await {
+                log::warn!("Meta Batch の続きの中断に失敗: {e}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 fn current_max_retry(state: &Arc<AppState>, job_id: &str, settings: &Settings) -> i64 {
     state
         .db
@@ -385,13 +478,7 @@ async fn retry_submit(
         }
 
         match submit(state, job_id, attempt, settings).await {
-            Ok(prompt_id) => {
-                return Some(Inflight {
-                    job_id: job_id.to_string(),
-                    prompt_id,
-                    attempt,
-                })
-            }
+            Ok(inf) => return Some(inf),
             Err((k, m)) if k.is_retryable() => {
                 // さらに失敗。次のループでバックオフを伸ばして再試行する。
                 state.log(Some(job_id), attempt, "warn", &m);
@@ -414,7 +501,7 @@ async fn submit(
     job_id: &str,
     attempt: i64,
     settings: &Settings,
-) -> Result<String, (FailureKind, String)> {
+) -> Result<Inflight, (FailureKind, String)> {
     let mut job = match state.db.get_job(job_id) {
         Ok(Some(j)) => j,
         Ok(None) => {
@@ -480,7 +567,11 @@ async fn submit(
     state.emit_job(&job);
 
     // 4. 投入
-    match client.queue_prompt(&prompt, &state.client_id).await {
+    let tag = run_tag(&job);
+    match client
+        .queue_prompt(&prompt, &state.client_id, tag.as_deref())
+        .await
+    {
         Ok(prompt_id) => {
             job.prompt_id = Some(prompt_id.clone());
             job.updated_at = util::now_iso();
@@ -492,7 +583,7 @@ async fn submit(
                 "info",
                 &format!("ComfyUI に投入しました (prompt_id={prompt_id})"),
             );
-            Ok(prompt_id)
+            Ok(Inflight::new(&job, prompt_id))
         }
         Err(AppError::Validation(msg)) => Err((FailureKind::Validation, msg)),
         Err(e) => Err((FailureKind::Connection, e.to_string())),
@@ -568,10 +659,17 @@ enum WaitOutcome {
 
 async fn wait_for_completion(
     state: &Arc<AppState>,
-    inflight: &Inflight,
+    inflight: &mut Inflight,
     settings: &Settings,
 ) -> WaitOutcome {
-    let prompt_id = inflight.prompt_id.clone();
+    // Meta Batch では反復ごとに変わる (SPEC §3.5)
+    let mut prompt_id = inflight.prompt_id.clone();
+    let mut following = false;
+    state
+        .runner
+        .inner
+        .interrupt_requested
+        .store(false, Ordering::SeqCst);
     let mut ws_rx = state.ws_subscribe().await;
     let mut ticker = tokio::time::interval(Duration::from_millis(
         settings.polling.history_interval_ms.max(250),
@@ -650,9 +748,70 @@ async fn wait_for_completion(
 
         match client.history(&prompt_id).await {
             Ok(Some(entry)) => {
+                // Meta Batch の途中の反復。成功していてもジョブとしては続いている。
+                if entry.is_success() && entry.has_unfinished_batch() {
+                    if state
+                        .runner
+                        .inner
+                        .interrupt_requested
+                        .load(Ordering::SeqCst)
+                    {
+                        // 反復の終わり際の中断は ComfyUI 側で空振りするので、ここで止める
+                        return WaitOutcome::Interrupted;
+                    }
+                    let found = match inflight.run_tag.as_deref() {
+                        Some(tag) => client.find_successor(&entry, tag).await,
+                        None => Ok(None),
+                    };
+                    match found {
+                        Ok(Some(next)) => {
+                            http_errors = 0;
+                            missing_since = None;
+                            if !following {
+                                following = true;
+                                state.log(
+                                    Some(&inflight.job_id),
+                                    inflight.attempt,
+                                    "info",
+                                    "Meta Batch の反復を検出しました。最後の反復まで追跡します",
+                                );
+                            }
+                            follow(state, inflight, &next);
+                            prompt_id = next;
+                            // 次の反復も既に終わっているかもしれないので、すぐ確かめる
+                            ticker.reset_immediately();
+                        }
+                        Ok(None) => {
+                            http_errors = 0;
+                            let since = missing_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() > MISSING_GRACE {
+                                return WaitOutcome::Failure {
+                                    kind: FailureKind::Unknown,
+                                    message: "Meta Batch の途中ですが、次の反復が ComfyUI に\
+                                              見つかりません。キューから削除された可能性があります。"
+                                        .into(),
+                                };
+                            }
+                        }
+                        Err(e) => {
+                            http_errors += 1;
+                            if http_errors >= MAX_CONSECUTIVE_HTTP_ERRORS {
+                                return WaitOutcome::Failure {
+                                    kind: FailureKind::Connection,
+                                    message: e.to_string(),
+                                };
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 http_errors = 0;
                 missing_since = None;
-                if entry.completed {
+                if entry.is_finished() {
+                    if entry.is_interrupted() {
+                        return WaitOutcome::Interrupted;
+                    }
                     return if entry.is_success() {
                         WaitOutcome::Success {
                             outputs: entry.outputs,
@@ -728,6 +887,17 @@ async fn wait_for_completion(
                 }
             }
         }
+    }
+}
+
+/// 監視対象を次の反復へ移す。再起動後もそこから再開できるよう DB にも残す。
+fn follow(state: &Arc<AppState>, inflight: &mut Inflight, next: &str) {
+    inflight.prompt_id = next.to_string();
+    if let Ok(Some(mut job)) = state.db.get_job(&inflight.job_id) {
+        job.prompt_id = Some(next.to_string());
+        job.updated_at = util::now_iso();
+        let _ = state.db.update_job(&job);
+        state.emit_job(&job);
     }
 }
 
@@ -883,8 +1053,28 @@ pub async fn recover_on_startup(state: &Arc<AppState>) {
         };
 
         match client.history(&prompt_id).await {
-            Ok(Some(entry)) if entry.completed => {
-                if entry.is_success() {
+            Ok(Some(entry)) if entry.is_success() && entry.has_unfinished_batch() => {
+                // Meta Batch の途中。続きが残っていれば監視を再開し、反復を辿り直す。
+                let next = match run_tag(&job) {
+                    Some(tag) => client.find_successor(&entry, &tag).await.ok().flatten(),
+                    None => None,
+                };
+                if next.is_some() {
+                    resume.push(Inflight::new(&job, prompt_id));
+                } else {
+                    mark_unknown(
+                        state,
+                        &mut job,
+                        "Meta Batch の途中で、次の反復が ComfyUI に見つかりません。\
+                         出力を確認してください。",
+                    )
+                    .await;
+                }
+            }
+            Ok(Some(entry)) if entry.is_finished() => {
+                if entry.is_interrupted() {
+                    revert_to_pending(state, &id, "ComfyUI 側で中断されました").await;
+                } else if entry.is_success() {
                     finalize_success(state, &id, entry.outputs).await;
                 } else {
                     finalize_failure(
@@ -905,11 +1095,7 @@ pub async fn recover_on_startup(state: &Arc<AppState>) {
                     .map(|q| q.contains(&prompt_id))
                     .unwrap_or(false)
                 {
-                    resume.push(Inflight {
-                        job_id: id.clone(),
-                        prompt_id,
-                        attempt: job.attempt,
-                    });
+                    resume.push(Inflight::new(&job, prompt_id));
                 } else {
                     mark_unknown(state, &mut job, "実行が途中で終わった可能性があります").await;
                 }
@@ -920,11 +1106,7 @@ pub async fn recover_on_startup(state: &Arc<AppState>) {
                     .map(|q| q.contains(&prompt_id))
                     .unwrap_or(false)
                 {
-                    resume.push(Inflight {
-                        job_id: id.clone(),
-                        prompt_id,
-                        attempt: job.attempt,
-                    });
+                    resume.push(Inflight::new(&job, prompt_id));
                 } else {
                     // SPEC §7.2: 履歴が無いことは「未実行」を意味しない。
                     // 自動で未実行に戻すと既完了ジョブの再実行で出力を上書きしうるため、
@@ -964,4 +1146,35 @@ async fn mark_unknown(state: &Arc<AppState>, job: &mut Job, message: &str) {
     let _ = state.db.update_job(job);
     state.log(Some(&job.id), job.attempt, "warn", message);
     state.emit_job(job);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn job(class_type: &str, attempt: i64) -> Job {
+        serde_json::from_value(json!({
+            "id": "j1", "name": "n", "templateId": "t", "templateName": "t",
+            "paramValues": {}, "state": "running", "attempt": attempt,
+            "maxRetry": 2, "priority": 0,
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
+            "startedAt": "2026-01-01T00:00:00Z",
+            "resolvedPrompt": {"2": {"class_type": class_type, "inputs": {}}},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_meta_batch_jobs_are_tagged() {
+        assert!(run_tag(&job("KSampler", 0)).is_none());
+        assert!(run_tag(&job("VHS_BatchManager", 0)).is_some());
+    }
+
+    #[test]
+    fn run_tag_is_stable_but_differs_per_attempt() {
+        let tag = |attempt| run_tag(&job("VHS_BatchManager", attempt));
+        assert_eq!(tag(0), tag(0));
+        assert_ne!(tag(0), tag(1));
+    }
 }
