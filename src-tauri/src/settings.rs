@@ -74,7 +74,7 @@ impl Default for RetrySettings {
 pub struct ExecutionSettings {
     /// 先読み投入数 0〜3 (SPEC §6.5)
     pub lookahead: u32,
-    /// 連続実行中に失敗したら後続を中止する
+    /// ジョブの失敗が確定したら後続を中止する。`false` ならそのジョブだけ飛ばして続ける
     pub stop_on_failure: bool,
 }
 
@@ -133,10 +133,51 @@ impl Default for UiSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchMode {
+    /// 自動では起動しない
+    Off,
+    /// ジョブの実行時に、動いていなければ起動する
+    #[default]
+    OnRun,
+    /// アプリの起動時に起動し、アイドル中に落ちても起動し直す
+    OnAppStart,
+}
+
+/// ローカルの ComfyUI の自動起動 (SPEC §3.6)。`program` が空なら無効。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LaunchSettings {
+    pub mode: LaunchMode,
+    pub program: String,
+    /// `.bat` に書くのと同じ形の引数
+    pub args: String,
+    pub working_dir: String,
+    /// 起動してから応答するまで待つ上限。カスタムノードが多いと数分かかる。
+    pub ready_timeout_sec: u64,
+    /// 10 分間に許す再起動の回数
+    pub max_restarts: u32,
+}
+
+impl Default for LaunchSettings {
+    fn default() -> Self {
+        Self {
+            mode: LaunchMode::default(),
+            program: String::new(),
+            args: String::new(),
+            working_dir: String::new(),
+            ready_timeout_sec: 300,
+            max_restarts: 5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub comfyui: ComfyUiSettings,
+    pub launch: LaunchSettings,
     pub polling: PollingSettings,
     pub retry: RetrySettings,
     pub execution: ExecutionSettings,

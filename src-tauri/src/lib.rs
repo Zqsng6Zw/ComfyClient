@@ -4,6 +4,7 @@ pub mod commands;
 pub mod db;
 pub mod error;
 pub mod exchange;
+pub mod launcher;
 pub mod model;
 pub mod resolve;
 pub mod runner;
@@ -110,6 +111,8 @@ pub fn run() {
                         Err(e) => state.emit_connection(false, Some(e.to_string())).await,
                     }
                     runner::recover_on_startup(&state).await;
+                    // 復元の判定が済んでから。先に起動すると履歴が空の ComfyUI に問い合わせてしまう
+                    launcher::monitor(state).await;
                 }
             });
 
@@ -118,6 +121,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::update_settings,
+            commands::set_stop_on_failure,
             commands::test_connection,
             commands::connection_status,
             commands::list_templates,
@@ -167,6 +171,10 @@ pub fn run() {
             commands::path_exists,
             commands::app_paths,
             commands::recheck_running,
+            commands::comfy_process_status,
+            commands::comfy_start,
+            commands::comfy_stop,
+            commands::read_launch_bat,
         ])
         .run(tauri::generate_context!())
         .expect("ComfyClient の起動に失敗しました");

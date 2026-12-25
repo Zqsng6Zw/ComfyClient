@@ -17,6 +17,7 @@ import type {
   JobState,
   JobTemplate,
   ParamDef,
+  ProcessStatus,
   ProgressEvent,
   QueueStatus,
   Settings,
@@ -28,6 +29,61 @@ export default function App() {
     <ToastProvider>
       <Shell />
     </ToastProvider>
+  );
+}
+
+/** ComfyUI の起動・停止。起動コマンドが未設定なら何も出さない。 */
+function ProcessControl({ proc, connected }: { proc: ProcessStatus; connected: boolean }) {
+  const toast = useToast();
+  const managed = proc.state === "starting" || proc.state === "running";
+  if (!proc.configured && !managed) return null;
+
+  const run = (fn: () => Promise<void>) => fn().catch((e) => toast.error(api.errText(e)));
+  const label = {
+    unmanaged: null,
+    starting: "起動中…",
+    running: null,
+    exited: "終了しました",
+    failed: "起動できません",
+  }[proc.state];
+
+  return (
+    <span title={proc.message ?? undefined}>
+      {label && (
+        <span style={proc.state === "failed" ? { color: "var(--err)" } : undefined}>{label} </span>
+      )}
+      {managed ? (
+        <button
+          className="ghost"
+          style={{ padding: "0 6px" }}
+          onClick={() => {
+            if (window.confirm("ComfyUI を停止します。\nブラウザから実行中の処理も止まります。"))
+              void run(api.comfyStop);
+          }}
+        >
+          ComfyUI を停止
+        </button>
+      ) : (
+        !connected && (
+          <button
+            className="ghost"
+            style={{ padding: "0 6px" }}
+            onClick={() => void run(api.comfyStart)}
+          >
+            ComfyUI を起動
+          </button>
+        )
+      )}
+      {proc.state !== "unmanaged" && (
+        <button
+          className="ghost"
+          style={{ padding: "0 6px" }}
+          onClick={() => void run(() => api.openPath(proc.logPath))}
+        >
+          ログ
+        </button>
+      )}
+    </span>
   );
 }
 
@@ -77,6 +133,7 @@ function Shell() {
     stopping: false,
   });
   const [conn, setConn] = useState<ConnectionStatus | null>(null);
+  const [proc, setProc] = useState<ProcessStatus | null>(null);
   const [progress, setProgress] = useState<Record<string, ProgressEvent>>({});
 
   const [dialog, setDialog] = useState<
@@ -148,6 +205,7 @@ function Shell() {
       .catch((e) => toast.error(api.errText(e)));
     api.queueStatus().then(setQueue).catch(() => {});
     api.connectionStatus().then(setConn).catch(() => {});
+    api.comfyProcessStatus().then(setProc).catch(() => {});
   }, [reloadTemplates, toast]);
 
   useEffect(() => {
@@ -183,6 +241,7 @@ function Shell() {
       api.onQueueChanged(setQueue),
       api.onProgress((p) => setProgress((prev) => ({ ...prev, [p.jobId]: p }))),
       api.onConnection(setConn),
+      api.onProcess(setProc),
       api.onLog((l) => {
         if (l.level === "error") toast.error(l.message);
         else if (l.level === "warn" && !l.jobId) toast.warn(l.message);
@@ -649,6 +708,25 @@ function Shell() {
           このジョブを中断
         </button>
 
+        {settings && (
+          <label
+            className="row"
+            title="リトライしても成功しなかったときの動作です。停止した場合、残りのジョブは未実行のまま残ります。実行中でも変更できます"
+          >
+            <span>失敗時:</span>
+            <select
+              value={settings.execution.stopOnFailure ? "stop" : "skip"}
+              onChange={(e) => {
+                const stop = e.target.value === "stop";
+                void act(async () => setSettings(await api.setStopOnFailure(stop)));
+              }}
+            >
+              <option value="stop">全体を停止</option>
+              <option value="skip">スキップして続行</option>
+            </select>
+          </label>
+        )}
+
         <span className="spacer" />
 
         <button
@@ -698,6 +776,7 @@ function Shell() {
           ComfyUI {conn?.httpOk ? "接続中" : "未接続"}
           {conn?.apiPrefix ? ` (${conn.apiPrefix})` : ""}
         </span>
+        {proc && <ProcessControl proc={proc} connected={!!conn?.httpOk} />}
         <span>
           <span className={`dot ${conn?.wsOk ? "ok" : "idle"}`} />
           WebSocket {conn?.wsOk ? "接続中" : "切断"}

@@ -3,7 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import * as api from "../api";
 import Modal from "./Modal";
 import { useToast } from "./Toasts";
-import type { AppPaths, ConnectionStatus, Settings } from "../types";
+import type { AppPaths, ConnectionStatus, LaunchMode, Settings } from "../types";
 
 interface Props {
   onClose: () => void;
@@ -61,6 +61,24 @@ export default function SettingsDialog({ onClose, onSaved }: Props) {
     const dir = await open({ directory: true, multiple: false });
     if (typeof dir === "string") {
       setS({ ...s, paths: { ...s.paths, templatesDir: dir } });
+    }
+  };
+
+  const setLaunch = (patch: Partial<Settings["launch"]>) =>
+    setS({ ...s, launch: { ...s.launch, ...patch } });
+
+  const pickLaunchBat = async () => {
+    const path = await open({
+      multiple: false,
+      filters: [{ name: "バッチファイル", extensions: ["bat", "cmd"] }],
+    });
+    if (typeof path !== "string") return;
+    try {
+      const { warnings, ...cmd } = await api.readLaunchBat(path);
+      setLaunch(cmd);
+      for (const w of warnings) toast.warn(w);
+    } catch (e) {
+      toast.error(api.errText(e));
     }
   };
 
@@ -137,6 +155,66 @@ export default function SettingsDialog({ onClose, onSaved }: Props) {
         )}
       </Group>
 
+      <Group title="ComfyUI の自動起動">
+        <div className="row">
+          <Field label="起動するタイミング" hint="「自動では起動しない」以外なら、ジョブの実行中に落ちたときも起動し直します">
+            <select
+              value={s.launch.mode}
+              onChange={(e) => setLaunch({ mode: e.target.value as LaunchMode })}
+            >
+              <option value="onRun">ジョブの実行時</option>
+              <option value="onAppStart">ComfyClient の起動時</option>
+              <option value="off">自動では起動しない</option>
+            </select>
+          </Field>
+          <button onClick={pickLaunchBat}>.bat から読み取る…</button>
+        </div>
+        <Field label="プログラム" hint="空なら自動起動は無効です。ベース URL がこの PC の場合だけ働きます">
+          <input
+            type="text"
+            className="mono"
+            placeholder=".\python_embeded\python.exe"
+            value={s.launch.program}
+            onChange={(e) => setLaunch({ program: e.target.value })}
+          />
+        </Field>
+        <Field label="引数">
+          <input
+            type="text"
+            className="mono"
+            placeholder="-s ComfyUI\main.py --windows-standalone-build"
+            value={s.launch.args}
+            onChange={(e) => setLaunch({ args: e.target.value })}
+          />
+        </Field>
+        <Field label="作業フォルダ">
+          <input
+            type="text"
+            className="mono"
+            value={s.launch.workingDir}
+            onChange={(e) => setLaunch({ workingDir: e.target.value })}
+          />
+        </Field>
+        <div className="row">
+          <Field label="応答を待つ上限（秒）">
+            <input
+              type="number"
+              min={1}
+              value={s.launch.readyTimeoutSec}
+              onChange={(e) => setLaunch({ readyTimeoutSec: Number(e.target.value) || 300 })}
+            />
+          </Field>
+          <Field label="再起動の上限（10 分あたり）">
+            <input
+              type="number"
+              min={0}
+              value={s.launch.maxRestarts}
+              onChange={(e) => setLaunch({ maxRestarts: Math.max(0, Number(e.target.value) || 0) })}
+            />
+          </Field>
+        </div>
+      </Group>
+
       <Group title="実行">
         <div className="row">
           <Field label="既定のリトライ回数">
@@ -189,11 +267,23 @@ export default function SettingsDialog({ onClose, onSaved }: Props) {
             />
           </Field>
         </div>
-        <Check
-          checked={s.execution.stopOnFailure}
-          onChange={(v) => setS({ ...s, execution: { ...s.execution, stopOnFailure: v } })}
-          label="失敗したら後続の実行を中止する"
-        />
+        <Field
+          label="リトライしても失敗したとき"
+          hint="実行バーの「失敗時」と同じ設定です。停止した場合、残りのジョブは未実行のまま残ります"
+        >
+          <select
+            value={s.execution.stopOnFailure ? "stop" : "skip"}
+            onChange={(e) =>
+              setS({
+                ...s,
+                execution: { ...s.execution, stopOnFailure: e.target.value === "stop" },
+              })
+            }
+          >
+            <option value="stop">全体を停止</option>
+            <option value="skip">そのジョブだけスキップして続行</option>
+          </select>
+        </Field>
       </Group>
 
       <Group title="パスとバッチ">

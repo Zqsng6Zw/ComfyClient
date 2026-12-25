@@ -14,9 +14,11 @@ import type {
   JobDetail,
   JobFilter,
   JobTemplate,
+  LaunchCommand,
   LogEvent,
   ParamSuggestion,
   ParamValues,
+  ProcessStatus,
   ProgressEvent,
   QueueStatus,
   Settings,
@@ -28,10 +30,22 @@ import type {
 export const getSettings = () => invoke<Settings>("get_settings");
 export const updateSettings = (next: Settings) =>
   invoke<Settings>("update_settings", { next });
+export const setStopOnFailure = (value: boolean) =>
+  invoke<Settings>("set_stop_on_failure", { value });
 export const testConnection = () => invoke<ConnectionStatus>("test_connection");
 export const connectionStatus = () =>
   invoke<ConnectionStatus>("connection_status");
 export const appPaths = () => invoke<AppPaths>("app_paths");
+
+// --- ComfyUI の起動と停止 --------------------------------------------------
+
+export const comfyProcessStatus = () =>
+  invoke<ProcessStatus>("comfy_process_status");
+/** 起動を始める。完了は onProcess で届く。 */
+export const comfyStart = () => invoke<void>("comfy_start");
+export const comfyStop = () => invoke<void>("comfy_stop");
+export const readLaunchBat = (path: string) =>
+  invoke<LaunchCommand>("read_launch_bat", { path });
 
 // --- テンプレート ----------------------------------------------------------
 
@@ -176,6 +190,10 @@ export const onConnection = (
   cb: (s: ConnectionStatus) => void,
 ): Promise<UnlistenFn> =>
   listen<ConnectionStatus>("connection-changed", (e) => cb(e.payload));
+export const onProcess = (
+  cb: (s: ProcessStatus) => void,
+): Promise<UnlistenFn> =>
+  listen<ProcessStatus>("comfy-process-changed", (e) => cb(e.payload));
 export const onLog = (cb: (l: LogEvent) => void): Promise<UnlistenFn> =>
   listen<LogEvent>("app-log", (e) => cb(e.payload));
 

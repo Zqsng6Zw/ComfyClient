@@ -5,6 +5,7 @@
 
 use crate::comfy::{ComfyClient, ComfyEvent};
 use crate::error::AppError;
+use crate::launcher::{self, Liveness};
 use crate::model::*;
 use crate::settings::Settings;
 use crate::state::AppState;
@@ -19,6 +20,8 @@ use tokio::sync::{broadcast, mpsc, Notify};
 
 /// 連続して何回 HTTP エラーが続いたら接続断とみなすか。
 const MAX_CONSECUTIVE_HTTP_ERRORS: u32 = 5;
+/// 自動起動が有効なときの回数。ポートが閉じたことも確かめるので早めに見切れる。
+const MAX_HTTP_ERRORS_BEFORE_RELAUNCH: u32 = 2;
 /// 履歴にもキューにも現れない状態がこの時間続いたら見失ったとみなす。
 const MISSING_GRACE: Duration = Duration::from_secs(15);
 /// WS で実行エラーを受けてから履歴の更新を待つ猶予。
@@ -241,6 +244,7 @@ pub async fn worker(state: Arc<AppState>, mut wake: mpsc::UnboundedReceiver<()>)
 
 async fn run_batch(state: &Arc<AppState>) {
     let mut inflight: VecDeque<Inflight> = state.runner.take_resume().into();
+    state.supervisor.reset();
 
     loop {
         let settings = state.settings_snapshot().await;
@@ -253,6 +257,10 @@ async fn run_batch(state: &Arc<AppState>) {
             };
             sync_active(state, &inflight, Some(&job_id));
 
+            if !comfy_ready(state, &job_id).await {
+                sync_active(state, &inflight, None);
+                continue;
+            }
             match submit(state, &job_id, 0, &settings).await {
                 Ok(inf) => inflight.push_back(inf),
                 Err((kind, msg)) => {
@@ -261,16 +269,12 @@ async fn run_batch(state: &Arc<AppState>) {
                         match retry_submit(state, &job_id, 0, kind, &msg, &settings).await {
                             Some(inf) => inflight.push_back(inf),
                             None => {
-                                if settings.execution.stop_on_failure {
-                                    state.runner.stop_graceful();
-                                }
+                                stop_after_failure(state).await;
                             }
                         }
                     } else {
                         finalize_failure(state, &job_id, kind, &msg).await;
-                        if settings.execution.stop_on_failure {
-                            state.runner.stop_graceful();
-                        }
+                        stop_after_failure(state).await;
                     }
                 }
             }
@@ -328,14 +332,7 @@ async fn run_batch(state: &Arc<AppState>) {
             }
         };
 
-        if failed && settings.execution.stop_on_failure {
-            state.log(
-                None,
-                0,
-                "warn",
-                "失敗したため後続の実行を中止します（設定: stopOnFailure）",
-            );
-            state.runner.stop_graceful();
+        if failed && stop_after_failure(state).await {
             cancel_inflight(state, &mut inflight).await;
             break;
         }
@@ -353,6 +350,26 @@ async fn run_batch(state: &Arc<AppState>) {
     }
 
     sync_active(state, &VecDeque::new(), None);
+}
+
+/// ジョブの失敗が確定したあと、設定に従って後続を中止する。中止したら `true`。
+///
+/// 長いジョブの実行中に選び直せるよう、開始時ではなくこの時点の設定を見る。
+async fn stop_after_failure(state: &Arc<AppState>) -> bool {
+    if !state.settings_snapshot().await.execution.stop_on_failure {
+        return false;
+    }
+    // 利用者の停止操作や起動失敗で既に止まるときは、理由を上書きしない
+    if !state.runner.is_stopping() {
+        state.log(
+            None,
+            0,
+            "warn",
+            "ジョブが失敗したため後続の実行を中止しました。残りは未実行のままです",
+        );
+    }
+    state.runner.stop_graceful();
+    true
 }
 
 fn sync_active(state: &Arc<AppState>, inflight: &VecDeque<Inflight>, extra: Option<&str>) {
@@ -443,6 +460,62 @@ fn current_max_retry(state: &Arc<AppState>, job_id: &str, settings: &Settings) -
         .unwrap_or(settings.retry.max_retry)
 }
 
+/// 投入の前に ComfyUI が使えるのを待つ。必要なら起動する (SPEC §3.6)。
+///
+/// 起動の待ち時間はリトライに数えない。起動できないときはジョブのせいではないので、
+/// 失敗にせず未実行に戻し、連続実行を止める。戻り値が `false` なら投入してはならない。
+async fn comfy_ready(state: &Arc<AppState>, job_id: &str) -> bool {
+    tokio::select! {
+        r = launcher::ensure_ready(state, false) => match r {
+            Ok(()) => true,
+            Err(e) => {
+                revert_to_pending(state, job_id, &e.to_string()).await;
+                state.log(
+                    None,
+                    0,
+                    "error",
+                    &format!("ComfyUI を起動できないため実行を中止します: {e}"),
+                );
+                state.runner.stop_graceful();
+                false
+            }
+        },
+        _ = state.runner.wait_cancel() => {
+            revert_to_pending(state, job_id, "実行が停止されました").await;
+            false
+        }
+    }
+}
+
+/// HTTP の失敗を数え、監視を打ち切るべきなら結果を返す。
+async fn on_http_error(
+    state: &Arc<AppState>,
+    http_errors: &mut u32,
+    message: String,
+) -> Option<WaitOutcome> {
+    if let Liveness::Dead(code) = state.supervisor.liveness() {
+        return Some(WaitOutcome::Failure {
+            kind: FailureKind::Connection,
+            message: launcher::exit_message(code),
+        });
+    }
+    // 動いているのに再投入すると、同じジョブが二重に走ってしまう
+    if launcher::still_occupied(state).await {
+        *http_errors = 0;
+        return None;
+    }
+    *http_errors += 1;
+    let limit = if launcher::is_enabled(&state.settings_snapshot().await) {
+        MAX_HTTP_ERRORS_BEFORE_RELAUNCH
+    } else {
+        MAX_CONSECUTIVE_HTTP_ERRORS
+    };
+    (*http_errors >= limit).then_some(WaitOutcome::Failure {
+        kind: FailureKind::Connection,
+        message,
+    })
+}
+
 /// バックオフしてから再投入する (SPEC §6.4)。
 async fn retry_submit(
     state: &Arc<AppState>,
@@ -477,6 +550,9 @@ async fn retry_submit(
             }
         }
 
+        if !comfy_ready(state, job_id).await {
+            return None;
+        }
         match submit(state, job_id, attempt, settings).await {
             Ok(inf) => return Some(inf),
             Err((k, m)) if k.is_retryable() => {
@@ -735,12 +811,8 @@ async fn wait_for_completion(
         let client = match state.client().await {
             Ok(c) => c,
             Err(e) => {
-                http_errors += 1;
-                if http_errors >= MAX_CONSECUTIVE_HTTP_ERRORS {
-                    return WaitOutcome::Failure {
-                        kind: FailureKind::Connection,
-                        message: e.to_string(),
-                    };
+                if let Some(o) = on_http_error(state, &mut http_errors, e.to_string()).await {
+                    return o;
                 }
                 continue;
             }
@@ -794,12 +866,10 @@ async fn wait_for_completion(
                             }
                         }
                         Err(e) => {
-                            http_errors += 1;
-                            if http_errors >= MAX_CONSECUTIVE_HTTP_ERRORS {
-                                return WaitOutcome::Failure {
-                                    kind: FailureKind::Connection,
-                                    message: e.to_string(),
-                                };
+                            if let Some(o) =
+                                on_http_error(state, &mut http_errors, e.to_string()).await
+                            {
+                                return o;
                             }
                         }
                     }
@@ -867,23 +937,17 @@ async fn wait_for_completion(
                         }
                     }
                     Err(e) => {
-                        http_errors += 1;
-                        if http_errors >= MAX_CONSECUTIVE_HTTP_ERRORS {
-                            return WaitOutcome::Failure {
-                                kind: FailureKind::Connection,
-                                message: e.to_string(),
-                            };
+                        if let Some(o) = on_http_error(state, &mut http_errors, e.to_string()).await
+                        {
+                            return o;
                         }
                     }
                 }
             }
             Err(e) => {
-                http_errors += 1;
-                if http_errors >= MAX_CONSECUTIVE_HTTP_ERRORS {
-                    return WaitOutcome::Failure {
-                        kind: FailureKind::Connection,
-                        message: format!("ComfyUI との通信が続けて失敗しました: {e}"),
-                    };
+                let message = format!("ComfyUI との通信が続けて失敗しました: {e}");
+                if let Some(o) = on_http_error(state, &mut http_errors, message).await {
+                    return o;
                 }
             }
         }

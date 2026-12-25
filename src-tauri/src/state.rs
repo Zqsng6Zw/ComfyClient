@@ -3,6 +3,7 @@
 use crate::comfy::{ComfyClient, WsHandle};
 use crate::db::Db;
 use crate::error::Result;
+use crate::launcher::{ProcessStatus, Supervisor, EV_PROCESS};
 use crate::model::*;
 use crate::runner::Runner;
 use crate::settings::Settings;
@@ -23,6 +24,7 @@ pub struct AppState {
     /// `POST /prompt` と `/ws?clientId=` の両方で同じ値を使う必要がある (SPEC §3.3)。
     pub client_id: String,
     pub runner: Runner,
+    pub supervisor: Supervisor,
 }
 
 impl AppState {
@@ -42,6 +44,7 @@ impl AppState {
             ws: Mutex::new(None),
             client_id: util::new_id(),
             runner,
+            supervisor: Supervisor::default(),
         }
     }
 
@@ -135,6 +138,10 @@ impl AppState {
 
     pub fn emit_queue(&self) {
         let _ = self.app.emit(EV_QUEUE_CHANGED, self.runner.status());
+    }
+
+    pub fn emit_process(&self, status: ProcessStatus) {
+        let _ = self.app.emit(EV_PROCESS, status);
     }
 
     pub fn emit_progress(&self, ev: ProgressEvent) {

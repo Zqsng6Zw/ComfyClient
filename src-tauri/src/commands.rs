@@ -6,6 +6,7 @@
 use crate::batch::{self, BatchPreview, BatchRequest};
 use crate::error::{AppError, Result};
 use crate::exchange::{self, ImportOutcome, Incoming};
+use crate::launcher::{self, LaunchCommand, ProcessStatus};
 use crate::model::*;
 use crate::runner;
 use crate::settings::{self, Settings};
@@ -35,11 +36,24 @@ pub async fn update_settings(state: St<'_>, next: Settings) -> Result<Settings> 
         let mut guard = state.settings.write().await;
         *guard = next.clone();
     }
+    state.supervisor.reset();
+    state.emit_process(launcher::status(&state).await);
     // 接続系の設定が変わった可能性があるので張り直す
     state.disconnect().await;
     if let Err(e) = state.reconnect().await {
         state.emit_connection(false, Some(e.to_string())).await;
     }
+    Ok(next)
+}
+
+/// 失敗時の動作だけを切り替える。実行中にも使うので、接続には触れない (SPEC §6.4)。
+#[tauri::command]
+pub async fn set_stop_on_failure(state: St<'_>, value: bool) -> Result<Settings> {
+    let mut guard = state.settings.write().await;
+    let mut next = guard.clone();
+    next.execution.stop_on_failure = value;
+    settings::save(&state.app_data_dir, &next)?;
+    *guard = next.clone();
     Ok(next)
 }
 
@@ -76,6 +90,48 @@ pub async fn connection_status(state: St<'_>) -> Result<ConnectionStatus> {
         queue_remaining: None,
         message: None,
     })
+}
+
+// ---------------------------------------------------------------------------
+// ComfyUI の起動と停止 (SPEC §3.6)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn comfy_process_status(state: St<'_>) -> Result<ProcessStatus> {
+    Ok(launcher::status(&state).await)
+}
+
+/// 起動を始める。応答するまで数分かかりうるので、完了は待たずイベントで知らせる。
+#[tauri::command]
+pub async fn comfy_start(state: St<'_>) -> Result<()> {
+    if !launcher::is_configured(&state.settings_snapshot().await) {
+        return Err(AppError::Input(
+            "起動コマンドが未設定か、ベース URL がこの PC を指していません".into(),
+        ));
+    }
+    state.supervisor.reset();
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = launcher::ensure_ready(&st, true).await {
+            st.log(None, 0, "error", &e.to_string());
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn comfy_stop(state: St<'_>) -> Result<()> {
+    if state.runner.is_busy() {
+        return Err(AppError::Input(
+            "ジョブの実行中です。先にジョブの実行を停止してください".into(),
+        ));
+    }
+    launcher::stop(&state).await
+}
+
+#[tauri::command]
+pub async fn read_launch_bat(path: String) -> Result<LaunchCommand> {
+    launcher::read_bat(std::path::Path::new(&path))
 }
 
 // ---------------------------------------------------------------------------

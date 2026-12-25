@@ -189,11 +189,36 @@ export interface LogEvent {
 
 export type ApiPrefixMode = "auto" | "none" | "api";
 
+export type LaunchMode = "off" | "onRun" | "onAppStart";
+
+/** .bat から読み取った起動コマンド */
+export interface LaunchCommand {
+  program: string;
+  args: string;
+  workingDir: string;
+  warnings: string[];
+}
+
+export interface ProcessStatus {
+  state: "unmanaged" | "starting" | "running" | "exited" | "failed";
+  configured: boolean;
+  message?: string | null;
+  logPath: string;
+}
+
 export interface Settings {
   comfyui: {
     baseUrl: string;
     apiPrefix: ApiPrefixMode;
     requestTimeoutSec: number;
+  };
+  launch: {
+    mode: LaunchMode;
+    program: string;
+    args: string;
+    workingDir: string;
+    readyTimeoutSec: number;
+    maxRestarts: number;
   };
   polling: { historyIntervalMs: number };
   retry: {
