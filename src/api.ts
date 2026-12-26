@@ -41,6 +41,8 @@ export const appPaths = () => invoke<AppPaths>("app_paths");
 
 export const comfyProcessStatus = () =>
   invoke<ProcessStatus>("comfy_process_status");
+/** 自動起動した ComfyUI の直近のログ（古い順）。表示するものが無ければ空。 */
+export const comfyRecentLog = () => invoke<string[]>("comfy_recent_log");
 /** 起動を始める。完了は onProcess で届く。 */
 export const comfyStart = () => invoke<void>("comfy_start");
 export const comfyStop = () => invoke<void>("comfy_stop");

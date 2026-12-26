@@ -172,6 +172,7 @@ pub fn run() {
             commands::app_paths,
             commands::recheck_running,
             commands::comfy_process_status,
+            commands::comfy_recent_log,
             commands::comfy_start,
             commands::comfy_stop,
             commands::read_launch_bat,

@@ -158,6 +158,8 @@ pub struct LaunchSettings {
     pub ready_timeout_sec: u64,
     /// 10 分間に許す再起動の回数
     pub max_restarts: u32,
+    /// 使用済みの ComfyUI を、次のジョブの前に起動し直す
+    pub restart_each_job: bool,
 }
 
 impl Default for LaunchSettings {
@@ -169,6 +171,7 @@ impl Default for LaunchSettings {
             working_dir: String::new(),
             ready_timeout_sec: 300,
             max_restarts: 5,
+            restart_each_job: false,
         }
     }
 }

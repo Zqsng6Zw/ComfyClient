@@ -101,6 +101,12 @@ pub async fn comfy_process_status(state: St<'_>) -> Result<ProcessStatus> {
     Ok(launcher::status(&state).await)
 }
 
+/// ComfyUI の最新ログ。表示するものが無ければ空。
+#[tauri::command]
+pub async fn comfy_recent_log(state: St<'_>) -> Result<Vec<String>> {
+    Ok(launcher::recent_log(&state, 10))
+}
+
 /// 起動を始める。応答するまで数分かかりうるので、完了は待たずイベントで知らせる。
 #[tauri::command]
 pub async fn comfy_start(state: St<'_>) -> Result<()> {

@@ -219,6 +219,7 @@ export interface Settings {
     workingDir: string;
     readyTimeoutSec: number;
     maxRestarts: number;
+    restartEachJob: boolean;
   };
   polling: { historyIntervalMs: number };
   retry: {

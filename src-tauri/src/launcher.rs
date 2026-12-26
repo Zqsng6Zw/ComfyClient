@@ -21,7 +21,11 @@ const RESTART_WINDOW: Duration = Duration::from_secs(600);
 const MAX_STARTUP_FAILURES: u32 = 3;
 const MONITOR_INTERVAL: Duration = Duration::from_secs(3);
 /// 残しておく過去のログの数。落ちたときのログが再起動で消えないようにする。
-const KEEP_LOGS: u32 = 5;
+const KEEP_LOGS: u32 = 20;
+/// ジョブごとの再起動で、止めた ComfyUI のポートが閉じるのを待つ上限。
+const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// 末尾を読む量。進捗バーは 1 行が長くなるので余裕をもたせる。
+const LOG_TAIL_BYTES: u64 = 32 * 1024;
 
 // ---------------------------------------------------------------------------
 // .bat の読み取り
@@ -159,6 +163,10 @@ pub fn is_enabled(settings: &Settings) -> bool {
     settings.launch.mode != LaunchMode::Off && is_configured(settings)
 }
 
+pub fn restarts_each_job(settings: &Settings) -> bool {
+    settings.launch.restart_each_job && is_enabled(settings)
+}
+
 async fn ping(settings: &Settings) -> bool {
     let prefix = match settings.comfyui.api_prefix {
         ApiPrefixMode::Api => "/api",
@@ -244,6 +252,7 @@ fn spawn(launch: &LaunchSettings, log_path: &Path) -> Result<Managed> {
         std::fs::create_dir_all(parent)?;
     }
     rotate_logs(log_path);
+    let _ = std::fs::remove_file(pid_path(log_path));
     let log = std::fs::File::create(log_path)?;
 
     let mut cmd = std::process::Command::new(&program);
@@ -263,12 +272,36 @@ fn spawn(launch: &LaunchSettings, log_path: &Path) -> Result<Managed> {
         .spawn()
         .map_err(|e| AppError::Other(format!("{} を起動できません: {e}", program.display())))?;
     let tree = sys::Tree::new(&child);
+    if let Err(e) = record_pid(log_path, child.id()) {
+        log::warn!("ComfyUI の PID を記録できません: {e}");
+    }
     Ok(Managed {
         child,
         tree,
         program,
         ready: false,
     })
+}
+
+fn pid_path(log_path: &Path) -> PathBuf {
+    log_path.with_extension("pid")
+}
+
+/// アプリを開き直したあとも、自分が起動した ComfyUI だと分かるように記録する。
+/// PID は使い回されるので、作成時刻と組にする。
+fn record_pid(log_path: &Path, pid: u32) -> std::io::Result<()> {
+    let Some(created) = sys::process_created(pid) else {
+        return Ok(());
+    };
+    std::fs::write(pid_path(log_path), format!("{pid} {created}"))
+}
+
+/// 以前このアプリが起動し、今も動いている ComfyUI の PID。
+fn recorded_pid(log_path: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(pid_path(log_path)).ok()?;
+    let (pid, created) = text.split_once(' ')?;
+    let pid = pid.parse().ok()?;
+    (sys::process_created(pid)? == created.trim().parse::<u64>().ok()?).then_some(pid)
 }
 
 fn rotate_logs(path: &Path) {
@@ -279,20 +312,52 @@ fn rotate_logs(path: &Path) {
     let _ = std::fs::rename(path, old(1));
 }
 
-/// ログの末尾。起動に失敗した理由を画面に出すために使う。
-fn log_tail(path: &Path, lines: usize) -> String {
+/// ログの末尾。空行は除く。
+fn log_tail(path: &Path, lines: usize) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let read = || -> std::io::Result<String> {
+    let read = || -> std::io::Result<(Vec<u8>, bool)> {
         let mut f = std::fs::File::open(path)?;
-        let len = f.metadata()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(8192)))?;
+        let start = f.metadata()?.len().saturating_sub(LOG_TAIL_BYTES);
+        f.seek(SeekFrom::Start(start))?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf)?;
-        Ok(String::from_utf8_lossy(&buf).to_string())
+        Ok((buf, start > 0))
     };
-    let text = strip_ansi(&read().unwrap_or_default());
-    let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    all[all.len().saturating_sub(lines)..].join("\n")
+    let (buf, cut) = read().unwrap_or_default();
+    let mut all = visible_lines(&String::from_utf8_lossy(&buf), cut);
+    all.split_off(all.len().saturating_sub(lines))
+}
+
+/// 端末に見えるはずの行を取り出す。`cut` なら先頭は行の途中から始まっている。
+///
+/// 進捗バーは `\r` で同じ行を書き換えるので、最後に書かれた分だけを残す。
+fn visible_lines(text: &str, cut: bool) -> Vec<String> {
+    strip_ansi(text)
+        .split('\n')
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let line = line.trim_end();
+            if cut && i == 0 && !line.contains('\r') {
+                return None;
+            }
+            let last = line.rsplit('\r').find(|s| !s.trim().is_empty())?;
+            Some(last.trim_end().to_string())
+        })
+        .collect()
+}
+
+/// 画面に出す最新のログ。このアプリが起動した ComfyUI のものでなければ空。
+///
+/// アプリを開き直すと起動した記録は失われるが、ComfyUI はログに書き続けている。
+/// ファイルが書き込み用に開かれたままなら、その ComfyUI のログとみなす。
+pub fn recent_log(state: &AppState, lines: usize) -> Vec<String> {
+    let path = log_path(state);
+    let ours = state.supervisor.lock().state != ProcessState::Unmanaged;
+    if ours || sys::is_being_written(&path) {
+        log_tail(&path, lines)
+    } else {
+        Vec::new()
+    }
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -515,7 +580,7 @@ pub async fn ensure_ready(state: &Arc<AppState>, force: bool) -> Result<()> {
                             format!(
                                 "ComfyUI が起動の途中で終了します（終了コード {}）\n{}",
                                 describe_exit(code),
-                                log_tail(&log_path(state), 8)
+                                log_tail(&log_path(state), 8).join("\n")
                             ),
                         )
                         .await;
@@ -549,6 +614,70 @@ pub async fn ensure_ready(state: &Arc<AppState>, force: bool) -> Result<()> {
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// 前のジョブで使われた ComfyUI を止める (SPEC §3.6)。続けて `ensure_ready` を呼ぶこと。
+///
+/// 解放されずに溜まったメモリを、プロセスごと OS に返させるため。
+/// 使われたかどうかは履歴で判断する。履歴は ComfyUI の起動で空になるので、
+/// ブラウザからの実行や、アプリを開き直す前の実行も数えられる。
+/// 止められないときは、理由を記録してそのまま使う。
+pub async fn stop_if_used(state: &Arc<AppState>, job_id: &str) {
+    let settings = state.settings_snapshot().await;
+    if !restarts_each_job(&settings) || !ping(&settings).await {
+        return;
+    }
+    let keep = |why: String| {
+        state.log(
+            Some(job_id),
+            0,
+            "warn",
+            &format!("ComfyUI を起動し直さずに実行します: {why}"),
+        );
+    };
+    let used = async {
+        let client = state.client().await?;
+        // キューから履歴へ移る間に見落とさないよう、キューを先に読む
+        let queue = client.queue().await?;
+        let busy = !queue.running.is_empty() || !queue.pending.is_empty();
+        Ok::<_, AppError>((busy, client.has_history().await?))
+    };
+    match used.await {
+        Ok((true, _)) => return keep("ほかの処理が ComfyUI のキューにあります".into()),
+        Ok((false, false)) => return,
+        Ok((false, true)) => {}
+        Err(e) => return keep(format!("状態を確認できません（{e}）")),
+    }
+
+    let sup = &state.supervisor;
+    let _guard = sup.starting.lock().await;
+    let alive = sup.liveness() == Liveness::Alive;
+    let managed = if alive {
+        sup.lock().managed.take()
+    } else {
+        None
+    };
+    if let Some(mut m) = managed {
+        m.kill();
+    } else if let Some(pid) = recorded_pid(&log_path(state)) {
+        sys::kill_tree(pid);
+    } else {
+        return keep("ComfyClient が起動したものではないため、止められません".into());
+    }
+    state.log(
+        None,
+        0,
+        "info",
+        "メモリを解放するため、次のジョブの前に ComfyUI を起動し直します",
+    );
+    // 予定した再起動なので、落ちたときの回数制限には数えない
+    sup.lock().launches.clear();
+    set_state(state, ProcessState::Unmanaged, None).await;
+
+    let deadline = Instant::now() + EXIT_TIMEOUT;
+    while port_open(&settings).await && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
@@ -687,20 +816,68 @@ mod sys {
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::process::{Child, Command};
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_SHARING_VIOLATION, FILETIME, STILL_ACTIVE,
+    };
     use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
         QueryInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, CREATE_NO_WINDOW,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+        CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+
+    /// 動いているプロセスの作成時刻。終了していれば `None`。
+    pub fn process_created(pid: u32) -> Option<u64> {
+        // SAFETY: 開いたハンドルは必ず閉じ、出力先はすべて有効
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let zero = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+            let mut code = 0;
+            let ok = GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) != 0
+                && GetExitCodeProcess(h, &mut code) != 0;
+            CloseHandle(h);
+            (ok && code == STILL_ACTIVE as u32).then_some(
+                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+            )
+        }
+    }
+
+    /// Job Object のハンドルを失ったプロセスを、子孫ごと終了させる。
+    pub fn kill_tree(pid: u32) {
+        let done = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Err(e) = done {
+            log::warn!("taskkill を実行できません: {e}");
+        }
+    }
 
     pub fn configure(cmd: &mut Command, args: &str) {
         // 引数は .bat に書かれたとおりに渡す
         cmd.raw_arg(args).creation_flags(CREATE_NO_WINDOW);
+    }
+
+    /// 他の誰かが書き込み用に開いているか。書き込みを許さない共有モードで開けなければ使用中。
+    pub fn is_being_written(path: &Path) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            // 確認の一瞬がログの繰り下げと重なっても、名前の変更を妨げない
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path)
+            .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
     }
 
     pub fn decode_ansi(bytes: &[u8]) -> String {
@@ -822,6 +999,16 @@ mod sys {
         cmd.args(args.split_whitespace());
     }
 
+    pub fn process_created(_pid: u32) -> Option<u64> {
+        None
+    }
+
+    pub fn kill_tree(_pid: u32) {}
+
+    pub fn is_being_written(_path: &Path) -> bool {
+        false
+    }
+
     pub fn decode_ansi(bytes: &[u8]) -> String {
         String::from_utf8_lossy(bytes).to_string()
     }
@@ -921,6 +1108,55 @@ mod tests {
         assert!(!sup.take_launch_slot(2));
         sup.reset();
         assert!(sup.take_launch_slot(2));
+    }
+
+    #[test]
+    fn visible_lines_keep_the_latest_progress() {
+        let text = "\u{1b}[32m[INFO]\u{1b}[0m a\r\n\r\n\r 10%|#\r 50%|##\r\nb\r\n\r  0%|\r 20%|#";
+        assert_eq!(
+            visible_lines(text, false),
+            ["[INFO] a", " 50%|##", "b", " 20%|#"]
+        );
+        // 途中から読んだ行は捨てるが、進捗バーなら最新の分は完全に読めている
+        assert_eq!(visible_lines("lf\nb\n", true), ["b"]);
+        assert_eq!(visible_lines("0%|\r 20%|#", true), [" 20%|#"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_whether_log_is_being_written() {
+        let path = std::env::temp_dir().join(format!("{}.log", crate::util::new_id()));
+        assert!(!sys::is_being_written(&path));
+        let writer = std::fs::File::create(&path).unwrap();
+        assert!(sys::is_being_written(&path));
+        drop(writer);
+        assert!(!sys::is_being_written(&path));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recorded_pid_must_be_the_same_live_process() {
+        let log = std::env::temp_dir().join(format!("{}.log", crate::util::new_id()));
+        assert_eq!(recorded_pid(&log), None, "記録がない");
+
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        record_pid(&log, child.id()).unwrap();
+        assert_eq!(recorded_pid(&log), Some(child.id()));
+
+        // 同じ PID でも作成時刻が違えば別のプロセス
+        std::fs::write(pid_path(&log), format!("{} 1", child.id())).unwrap();
+        assert_eq!(recorded_pid(&log), None);
+
+        record_pid(&log, child.id()).unwrap();
+        sys::kill_tree(child.id());
+        child.wait().unwrap();
+        assert_eq!(recorded_pid(&log), None, "終了している");
+        std::fs::remove_file(pid_path(&log)).unwrap();
     }
 
     #[test]

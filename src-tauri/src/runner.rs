@@ -248,7 +248,12 @@ async fn run_batch(state: &Arc<AppState>) {
 
     loop {
         let settings = state.settings_snapshot().await;
-        let capacity = (1 + settings.execution.lookahead as usize).max(1);
+        // ジョブごとに起動し直すなら、先に投入しておくことはできない
+        let capacity = if launcher::restarts_each_job(&settings) {
+            1
+        } else {
+            1 + settings.execution.lookahead as usize
+        };
 
         // --- 補充（先読み投入 SPEC §6.5）--------------------------------
         while inflight.len() < capacity && !state.runner.is_stopping() {
@@ -465,8 +470,12 @@ fn current_max_retry(state: &Arc<AppState>, job_id: &str, settings: &Settings) -
 /// 起動の待ち時間はリトライに数えない。起動できないときはジョブのせいではないので、
 /// 失敗にせず未実行に戻し、連続実行を止める。戻り値が `false` なら投入してはならない。
 async fn comfy_ready(state: &Arc<AppState>, job_id: &str) -> bool {
+    let ready = async {
+        launcher::stop_if_used(state, job_id).await;
+        launcher::ensure_ready(state, false).await
+    };
     tokio::select! {
-        r = launcher::ensure_ready(state, false) => match r {
+        r = ready => match r {
             Ok(()) => true,
             Err(e) => {
                 revert_to_pending(state, job_id, &e.to_string()).await;

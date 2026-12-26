@@ -360,6 +360,23 @@ impl ComfyClient {
         })
     }
 
+    /// 起動してから何か実行したか。
+    pub async fn has_history(&self) -> Result<bool> {
+        let resp = self
+            .http
+            .get(self.url("/history?max_items=1"))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(AppError::Connection(format!(
+                "GET /history が {} を返しました",
+                resp.status()
+            )));
+        }
+        let json: Value = resp.json().await?;
+        Ok(json.as_object().is_some_and(|m| !m.is_empty()))
+    }
+
     pub async fn queue_remaining(&self) -> Result<u64> {
         let resp = self.http.get(self.url("/prompt")).send().await?;
         let json: Value = resp.json().await?;

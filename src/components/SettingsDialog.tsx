@@ -213,6 +213,13 @@ export default function SettingsDialog({ onClose, onSaved }: Props) {
             />
           </Field>
         </div>
+        <Check
+          checked={s.launch.restartEachJob}
+          disabled={s.launch.mode === "off" || !s.launch.program.trim()}
+          onChange={(v) => setLaunch({ restartEachJob: v })}
+          label="ジョブごとに ComfyUI を起動し直す"
+          hint="ジョブを重ねるとメモリが足りなくなる場合に使います。ジョブの間に起動の待ち時間が入り、先読み投入は働きません"
+        />
       </Group>
 
       <Group title="実行">
@@ -415,15 +422,27 @@ function Check({
   checked,
   onChange,
   label,
+  hint,
+  disabled,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
   label: string;
+  hint?: string;
+  disabled?: boolean;
 }) {
   return (
     <label className="row" style={{ cursor: "pointer", marginBottom: 9 }}>
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      <span>{label}</span>
+      <input
+        type="checkbox"
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span>
+        {label}
+        {hint && <div className="hint">{hint}</div>}
+      </span>
     </label>
   );
 }

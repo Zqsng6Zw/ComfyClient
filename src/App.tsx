@@ -4,6 +4,7 @@ import * as api from "./api";
 import { registerDropTarget } from "./dragdrop";
 import { STATE_LABELS } from "./format";
 import BatchDialog from "./components/BatchDialog";
+import ComfyLog from "./components/ComfyLog";
 import JobDetail from "./components/JobDetail";
 import JobTable from "./components/JobTable";
 import NewJobDialog from "./components/NewJobDialog";
@@ -768,6 +769,8 @@ function Shell() {
         <button onClick={() => setDialog({ kind: "settings" })}>設定</button>
       </div>
       )}
+
+      <ComfyLog />
 
       {/* --- ステータスバー --- */}
       <div className="statusbar">
