@@ -24,6 +24,8 @@ const MONITOR_INTERVAL: Duration = Duration::from_secs(3);
 const KEEP_LOGS: u32 = 20;
 /// ジョブごとの再起動で、止めた ComfyUI のポートが閉じるのを待つ上限。
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// アプリを閉じるとき、ComfyUI のキューの確認にかける上限。
+const EXIT_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// 末尾を読む量。進捗バーは 1 行が長くなるので余裕をもたせる。
 const LOG_TAIL_BYTES: u64 = 32 * 1024;
 
@@ -199,10 +201,18 @@ async fn port_open(settings: &Settings) -> bool {
 // ---------------------------------------------------------------------------
 
 struct Managed {
-    child: std::process::Child,
-    tree: sys::Tree,
-    program: PathBuf,
+    process: Process,
     ready: bool,
+}
+
+enum Process {
+    Child {
+        child: std::process::Child,
+        tree: sys::Tree,
+        program: PathBuf,
+    },
+    /// 前回このアプリが起動し、アプリを閉じたあとも動いていたもの
+    Adopted(sys::Adopted),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -215,25 +225,42 @@ pub enum Liveness {
 
 impl Managed {
     fn liveness(&mut self) -> Liveness {
-        match self.child.try_wait() {
-            Ok(Some(status)) => {
-                let code = status.code().unwrap_or(-1);
-                // ComfyUI-Manager の再起動は os.execv で行われ、Windows では
-                // 「新しいプロセスを作って元は 0 で終わる」動きになる。
-                if code == 0 && self.tree.contains_image(&self.program) {
-                    Liveness::Alive
-                } else {
-                    Liveness::Dead(code)
+        match &mut self.process {
+            Process::Child {
+                child,
+                tree,
+                program,
+            } => match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code().unwrap_or(-1);
+                    // ComfyUI-Manager の再起動は os.execv で行われ、Windows では
+                    // 「新しいプロセスを作って元は 0 で終わる」動きになる。
+                    if code == 0 && tree.contains_image(program) {
+                        Liveness::Alive
+                    } else {
+                        Liveness::Dead(code)
+                    }
                 }
-            }
-            _ => Liveness::Alive,
+                _ => Liveness::Alive,
+            },
+            Process::Adopted(p) => match p.exit_code() {
+                None => Liveness::Alive,
+                // 上と同じ再起動かもしれないが、子孫は追えないので判断しない
+                Some(0) => Liveness::Unmanaged,
+                Some(code) => Liveness::Dead(code),
+            },
         }
     }
 
     fn kill(&mut self) {
-        self.tree.kill();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.process {
+            Process::Child { child, tree, .. } => {
+                tree.kill();
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Process::Adopted(p) => p.kill(),
+        }
     }
 }
 
@@ -276,11 +303,22 @@ fn spawn(launch: &LaunchSettings, log_path: &Path) -> Result<Managed> {
         log::warn!("ComfyUI の PID を記録できません: {e}");
     }
     Ok(Managed {
-        child,
-        tree,
-        program,
+        process: Process::Child {
+            child,
+            tree,
+            program,
+        },
         ready: false,
     })
+}
+
+impl Managed {
+    fn pid(&self) -> u32 {
+        match &self.process {
+            Process::Child { child, .. } => child.id(),
+            Process::Adopted(p) => p.pid(),
+        }
+    }
 }
 
 fn pid_path(log_path: &Path) -> PathBuf {
@@ -290,18 +328,31 @@ fn pid_path(log_path: &Path) -> PathBuf {
 /// アプリを開き直したあとも、自分が起動した ComfyUI だと分かるように記録する。
 /// PID は使い回されるので、作成時刻と組にする。
 fn record_pid(log_path: &Path, pid: u32) -> std::io::Result<()> {
-    let Some(created) = sys::process_created(pid) else {
+    let Some(p) = sys::Adopted::open(pid) else {
         return Ok(());
     };
-    std::fs::write(pid_path(log_path), format!("{pid} {created}"))
+    std::fs::write(pid_path(log_path), format!("{pid} {}", p.created()))
 }
 
-/// 以前このアプリが起動し、今も動いている ComfyUI の PID。
-fn recorded_pid(log_path: &Path) -> Option<u32> {
+/// 以前このアプリが起動し、今も動いている ComfyUI。
+fn recorded_process(log_path: &Path) -> Option<sys::Adopted> {
     let text = std::fs::read_to_string(pid_path(log_path)).ok()?;
     let (pid, created) = text.split_once(' ')?;
-    let pid = pid.parse().ok()?;
-    (sys::process_created(pid)? == created.trim().parse::<u64>().ok()?).then_some(pid)
+    let p = sys::Adopted::open(pid.parse().ok()?)?;
+    (p.exit_code().is_none() && p.created() == created.trim().parse::<u64>().ok()?).then_some(p)
+}
+
+/// 前回起動した ComfyUI が残っていれば引き継ぐ。アプリの起動時に一度だけ呼ぶ。
+pub fn adopt(state: &AppState) {
+    if let Some(p) = recorded_process(&log_path(state)) {
+        log::info!("前回起動した ComfyUI を引き継ぎます (pid={})", p.pid());
+        let mut g = state.supervisor.lock();
+        g.managed = Some(Managed {
+            process: Process::Adopted(p),
+            ready: true,
+        });
+        g.state = ProcessState::Running;
+    }
 }
 
 fn rotate_logs(path: &Path) {
@@ -543,7 +594,7 @@ pub async fn ensure_ready(state: &Arc<AppState>, force: bool) -> Result<()> {
             let path = log_path(state);
             match spawn(&settings.launch, &path) {
                 Ok(m) => {
-                    let pid = m.child.id();
+                    let pid = m.pid();
                     sup.lock().managed = Some(m);
                     state.log(
                         None,
@@ -652,19 +703,16 @@ pub async fn stop_if_used(state: &Arc<AppState>, job_id: &str) {
 
     let sup = &state.supervisor;
     let _guard = sup.starting.lock().await;
-    let alive = sup.liveness() == Liveness::Alive;
-    let managed = if alive {
+    // 先に liveness を見るのは、終わったものを止めたことにしないため
+    let managed = if sup.liveness() == Liveness::Alive {
         sup.lock().managed.take()
     } else {
         None
     };
-    if let Some(mut m) = managed {
-        m.kill();
-    } else if let Some(pid) = recorded_pid(&log_path(state)) {
-        sys::kill_tree(pid);
-    } else {
+    let Some(mut m) = managed else {
         return keep("ComfyClient が起動したものではないため、止められません".into());
-    }
+    };
+    m.kill();
     state.log(
         None,
         0,
@@ -730,6 +778,41 @@ pub async fn stop(state: &Arc<AppState>) -> Result<()> {
     Ok(())
 }
 
+/// アプリを閉じるときに、使われていない ComfyUI を止める (SPEC §3.6)。
+///
+/// 実行中のものは残し、次回起動時に追跡を再開する。使われていないと
+/// 確かめられないときも残す。
+pub async fn stop_on_exit(state: &Arc<AppState>) {
+    if !state.settings_snapshot().await.launch.stop_on_exit
+        || state.runner.is_busy()
+        || state.supervisor.liveness() != Liveness::Alive
+    {
+        return;
+    }
+    let ready = state
+        .supervisor
+        .lock()
+        .managed
+        .as_ref()
+        .is_some_and(|m| m.ready);
+    // 一度も応答していないなら、まだ何も受け付けていない
+    if ready {
+        let idle = async {
+            let queue = state.client().await?.queue().await?;
+            Ok::<_, AppError>(queue.running.is_empty() && queue.pending.is_empty())
+        };
+        if !matches!(
+            tokio::time::timeout(EXIT_CHECK_TIMEOUT, idle).await,
+            Ok(Ok(true))
+        ) {
+            return;
+        }
+    }
+    if let Err(e) = stop(state).await {
+        log::warn!("ComfyUI を停止できません: {e}");
+    }
+}
+
 /// 終了の検知と、「アプリの起動時」設定でのアイドル中の再起動を受け持つ。
 /// ジョブ実行中の再起動は runner が投入前に `ensure_ready` を呼んで行う。
 pub async fn monitor(state: Arc<AppState>) {
@@ -758,6 +841,11 @@ pub async fn monitor(state: Arc<AppState>) {
                 state.log(None, 0, "warn", &message);
                 set_state(&state, ProcessState::Exited, Some(message)).await;
                 state.emit_connection(false, None).await;
+            }
+            // 引き継いだものが正常終了した
+            Liveness::Unmanaged if current == ProcessState::Running => {
+                state.supervisor.lock().managed = None;
+                set_state(&state, ProcessState::Unmanaged, None).await;
             }
             // 起動待ちが停止操作で打ち切られたあと、起動が終わった
             Liveness::Alive if current == ProcessState::Starting && ping(&settings).await => {
@@ -830,37 +918,67 @@ mod sys {
         CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    /// 動いているプロセスの作成時刻。終了していれば `None`。
-    pub fn process_created(pid: u32) -> Option<u64> {
-        // SAFETY: 開いたハンドルは必ず閉じ、出力先はすべて有効
-        unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if h.is_null() {
-                return None;
-            }
-            let zero = FILETIME {
-                dwLowDateTime: 0,
-                dwHighDateTime: 0,
-            };
-            let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-            let mut code = 0;
-            let ok = GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) != 0
-                && GetExitCodeProcess(h, &mut code) != 0;
-            CloseHandle(h);
-            (ok && code == STILL_ACTIVE as u32).then_some(
-                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
-            )
-        }
+    /// PID から開いたプロセス。ハンドルを持つ間、PID は使い回されない。
+    pub struct Adopted {
+        pid: u32,
+        created: u64,
+        handle: OwnedHandle,
     }
 
-    /// Job Object のハンドルを失ったプロセスを、子孫ごと終了させる。
-    pub fn kill_tree(pid: u32) {
-        let done = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if let Err(e) = done {
-            log::warn!("taskkill を実行できません: {e}");
+    impl Adopted {
+        pub fn open(pid: u32) -> Option<Self> {
+            // SAFETY: 返ったハンドルは OwnedHandle が閉じ、出力先はすべて有効
+            unsafe {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if h.is_null() {
+                    return None;
+                }
+                let handle = OwnedHandle::from_raw_handle(h);
+                let zero = FILETIME {
+                    dwLowDateTime: 0,
+                    dwHighDateTime: 0,
+                };
+                let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+                if GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) == 0 {
+                    return None;
+                }
+                Some(Adopted {
+                    pid,
+                    created: (u64::from(created.dwHighDateTime) << 32)
+                        | u64::from(created.dwLowDateTime),
+                    handle,
+                })
+            }
+        }
+
+        pub fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        pub fn created(&self) -> u64 {
+            self.created
+        }
+
+        /// 動いていれば `None`。
+        pub fn exit_code(&self) -> Option<i32> {
+            let mut code = 0;
+            // SAFETY: ハンドルは self が保持している
+            let ok = unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) } != 0;
+            (ok && code != STILL_ACTIVE as u32).then_some(code as i32)
+        }
+
+        /// 子孫ごと終了させる。Job Object のハンドルは前回のアプリとともに失われている。
+        pub fn kill(&self) {
+            if self.exit_code().is_some() {
+                return;
+            }
+            let done = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &self.pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            if let Err(e) = done {
+                log::warn!("taskkill を実行できません: {e}");
+            }
         }
     }
 
@@ -999,11 +1117,23 @@ mod sys {
         cmd.args(args.split_whitespace());
     }
 
-    pub fn process_created(_pid: u32) -> Option<u64> {
-        None
-    }
+    pub struct Adopted;
 
-    pub fn kill_tree(_pid: u32) {}
+    impl Adopted {
+        pub fn open(_pid: u32) -> Option<Self> {
+            None
+        }
+        pub fn pid(&self) -> u32 {
+            0
+        }
+        pub fn created(&self) -> u64 {
+            0
+        }
+        pub fn exit_code(&self) -> Option<i32> {
+            None
+        }
+        pub fn kill(&self) {}
+    }
 
     pub fn is_being_written(_path: &Path) -> bool {
         false
@@ -1136,9 +1266,10 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn recorded_pid_must_be_the_same_live_process() {
+    fn recorded_process_must_be_the_same_live_one() {
         let log = std::env::temp_dir().join(format!("{}.log", crate::util::new_id()));
-        assert_eq!(recorded_pid(&log), None, "記録がない");
+        let found = || recorded_process(&log).map(|p| p.pid());
+        assert_eq!(found(), None, "記録がない");
 
         let mut child = std::process::Command::new("ping")
             .args(["-n", "30", "127.0.0.1"])
@@ -1146,16 +1277,22 @@ mod tests {
             .spawn()
             .unwrap();
         record_pid(&log, child.id()).unwrap();
-        assert_eq!(recorded_pid(&log), Some(child.id()));
+        assert_eq!(found(), Some(child.id()));
 
         // 同じ PID でも作成時刻が違えば別のプロセス
         std::fs::write(pid_path(&log), format!("{} 1", child.id())).unwrap();
-        assert_eq!(recorded_pid(&log), None);
+        assert_eq!(found(), None);
 
         record_pid(&log, child.id()).unwrap();
-        sys::kill_tree(child.id());
+        let mut m = Managed {
+            process: Process::Adopted(recorded_process(&log).unwrap()),
+            ready: true,
+        };
+        assert_eq!(m.liveness(), Liveness::Alive);
+        m.kill();
         child.wait().unwrap();
-        assert_eq!(recorded_pid(&log), None, "終了している");
+        assert!(matches!(m.liveness(), Liveness::Dead(_)));
+        assert_eq!(found(), None, "終了している");
         std::fs::remove_file(pid_path(&log)).unwrap();
     }
 

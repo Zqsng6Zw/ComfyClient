@@ -94,6 +94,7 @@ pub fn run() {
                 settings,
                 runner,
             ));
+            launcher::adopt(&state);
             app.manage(state.clone());
 
             // ジョブ実行ワーカー
@@ -177,6 +178,13 @@ pub fn run() {
             commands::comfy_stop,
             commands::read_launch_bat,
         ])
-        .run(tauri::generate_context!())
-        .expect("ComfyClient の起動に失敗しました");
+        .build(tauri::generate_context!())
+        .expect("ComfyClient の起動に失敗しました")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<Arc<state::AppState>>() {
+                    tauri::async_runtime::block_on(launcher::stop_on_exit(&state));
+                }
+            }
+        });
 }

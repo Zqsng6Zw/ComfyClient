@@ -220,6 +220,12 @@ export default function SettingsDialog({ onClose, onSaved }: Props) {
           label="ジョブごとに ComfyUI を起動し直す"
           hint="ジョブを重ねるとメモリが足りなくなる場合に使います。ジョブの間に起動の待ち時間が入り、先読み投入は働きません"
         />
+        <Check
+          checked={s.launch.stopOnExit}
+          onChange={(v) => setLaunch({ stopOnExit: v })}
+          label="ComfyClient を閉じるときに ComfyUI も止める"
+          hint="ジョブの実行中や、ブラウザからの処理がキューにあるときは止めずに残します"
+        />
       </Group>
 
       <Group title="実行">

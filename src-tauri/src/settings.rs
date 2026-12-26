@@ -160,6 +160,8 @@ pub struct LaunchSettings {
     pub max_restarts: u32,
     /// 使用済みの ComfyUI を、次のジョブの前に起動し直す
     pub restart_each_job: bool,
+    /// アプリを閉じるとき、起動した ComfyUI が使われていなければ止める
+    pub stop_on_exit: bool,
 }
 
 impl Default for LaunchSettings {
@@ -172,6 +174,7 @@ impl Default for LaunchSettings {
             ready_timeout_sec: 300,
             max_restarts: 5,
             restart_each_job: false,
+            stop_on_exit: true,
         }
     }
 }

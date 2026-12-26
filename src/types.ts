@@ -220,6 +220,7 @@ export interface Settings {
     readyTimeoutSec: number;
     maxRestarts: number;
     restartEachJob: boolean;
+    stopOnExit: boolean;
   };
   polling: { historyIntervalMs: number };
   retry: {
