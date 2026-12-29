@@ -5,6 +5,7 @@ use crate::model::*;
 use crate::util;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -92,7 +93,7 @@ pub struct BatchPreviewRow {
     pub values: ParamValues,
 }
 
-pub const DEFAULT_NAME_PATTERN: &str = "{template} #{index:04d}";
+pub const DEFAULT_NAME_PATTERN: &str = "{template} {suffix}";
 const PREVIEW_ROWS: usize = 20;
 
 /// 各軸の値リストを展開する。
@@ -274,13 +275,13 @@ pub fn preview(req: &BatchRequest, tpl: &JobTemplate, limit: usize) -> Result<Ba
     let (sets, axes) = build_value_sets(req, tpl)?;
     let pattern = req.name_pattern.as_deref().unwrap_or(DEFAULT_NAME_PATTERN);
 
-    let rows = sets
-        .iter()
-        .take(PREVIEW_ROWS)
+    let rows = job_names(pattern, tpl, &req.axes, &sets, PREVIEW_ROWS)
+        .into_iter()
+        .zip(&sets)
         .enumerate()
-        .map(|(i, values)| BatchPreviewRow {
+        .map(|(i, (name, values))| BatchPreviewRow {
             index: i + 1,
-            name: format_name(pattern, tpl, values, i + 1),
+            name,
             values: values.clone(),
         })
         .collect();
@@ -294,15 +295,103 @@ pub fn preview(req: &BatchRequest, tpl: &JobTemplate, limit: usize) -> Result<Ba
     })
 }
 
+/// `{suffix}` に使うパラメータ。優先する順の組で返す (SPEC §9.2)。
+///
+/// ジョブを見分けるための名前なので、ジョブごとに変わる軸を優先する。
+/// フォルダは出力先のように共通のことが多く、ファイルが無いときだけ使う。
+fn suffix_groups<'a>(tpl: &'a JobTemplate, axes: &[BatchAxis]) -> Vec<Vec<&'a ParamDef>> {
+    let mut params: Vec<&ParamDef> = tpl.parameters.iter().collect();
+    params.sort_by_key(|p| p.order);
+    let is_axis = |p: &ParamDef| axes.iter().any(|a| a.parameter_id == p.id);
+    let is_file = |p: &ParamDef| matches!(p.ty, ParamType::FilePath | ParamType::ComfyInputFile);
+    let is_dir = |p: &ParamDef| p.ty == ParamType::DirPath;
+    let pick = |f: &dyn Fn(&ParamDef) -> bool| params.iter().copied().filter(|p| f(p)).collect();
+    vec![
+        pick(&|p| is_axis(p) && is_file(p)),
+        pick(&|p| is_axis(p) && is_dir(p)),
+        pick(&is_file),
+        pick(&is_dir),
+    ]
+}
+
+/// パスのファイル名を ` + ` でつないだもの。パスの値が 1 つも無ければ `None`。
+fn path_suffix(groups: &[Vec<&ParamDef>], values: &ParamValues) -> Option<String> {
+    groups.iter().find_map(|group| {
+        let names: Vec<String> = group
+            .iter()
+            .filter_map(|p| values.get(&p.id).or(p.default.as_ref())?.as_str())
+            .map(|v| {
+                util::sanitize_file_name(&util::file_name(v.trim().trim_end_matches(['/', '\\'])))
+            })
+            .filter(|n| !n.is_empty())
+            .collect();
+        (!names.is_empty()).then(|| names.join(" + "))
+    })
+}
+
+/// 先頭 `limit` 件の名前を決める。
+///
+/// `{suffix}` をファイル名にすると、シードなど他の軸だけが違うジョブが同じ名前に
+/// なるので、その場合だけ番号を足す。重なりは `limit` より後ろも含めて調べる。
+fn job_names(
+    pattern: &str,
+    tpl: &JobTemplate,
+    axes: &[BatchAxis],
+    sets: &[ParamValues],
+    limit: usize,
+) -> Vec<String> {
+    let groups = suffix_groups(tpl, axes);
+    let plain = |i: usize, values: &ParamValues| {
+        let suffix = path_suffix(&groups, values);
+        let name = format_name(
+            pattern,
+            tpl,
+            values,
+            i + 1,
+            suffix.as_deref().unwrap_or(&format!("#{:04}", i + 1)),
+        );
+        (name, suffix)
+    };
+    if !pattern.contains("{suffix}") {
+        let named = sets.iter().take(limit).enumerate();
+        return named.map(|(i, v)| plain(i, v).0).collect();
+    }
+
+    let mut total: HashMap<String, usize> = HashMap::new();
+    for (i, values) in sets.iter().enumerate() {
+        *total.entry(plain(i, values).0).or_default() += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    sets.iter()
+        .take(limit)
+        .enumerate()
+        .map(|(i, values)| match plain(i, values) {
+            (name, Some(suffix)) if total[&name] > 1 => {
+                let n = seen.entry(name).or_default();
+                *n += 1;
+                format_name(pattern, tpl, values, i + 1, &format!("{suffix} #{n:02}"))
+            }
+            (name, _) => name,
+        })
+        .collect()
+}
+
 /// 命名規則を展開する (SPEC §9.2)。
 ///
 /// 使えるプレースホルダ:
 /// - `{template}` テンプレート名
+/// - `{suffix}` パス値のファイル名。無ければ `#0001` 形式の連番。呼び出し側が決めて渡す
 /// - `{index}` / `{index:04d}` 1 始まりの連番
 /// - `{date}` 生成日 (YYYY-MM-DD)
 /// - `{<パラメータID>}` その値
 /// - `{<パラメータID>.stem}` / `.basename` パス値のファイル名部分
-pub fn format_name(pattern: &str, tpl: &JobTemplate, values: &ParamValues, index: usize) -> String {
+fn format_name(
+    pattern: &str,
+    tpl: &JobTemplate,
+    values: &ParamValues,
+    index: usize,
+    suffix: &str,
+) -> String {
     let mut out = String::with_capacity(pattern.len() + 16);
     let mut rest = pattern;
 
@@ -315,7 +404,11 @@ pub fn format_name(pattern: &str, tpl: &JobTemplate, values: &ParamValues, index
             continue;
         };
         let token = &after[..end];
-        out.push_str(&expand_token(token, tpl, values, index));
+        if token == "suffix" {
+            out.push_str(suffix);
+        } else {
+            out.push_str(&expand_token(token, tpl, values, index));
+        }
         rest = &after[end + 1..];
     }
     out.push_str(rest);
@@ -414,36 +507,35 @@ pub fn build_jobs(
         .or(tpl.defaults.max_retry)
         .unwrap_or(default_max_retry);
 
+    let names = job_names(pattern, tpl, &req.axes, &sets, sets.len());
+
     Ok(sets
         .into_iter()
-        .enumerate()
-        .map(|(i, values)| {
-            let name = format_name(pattern, tpl, &values, i + 1);
-            Job {
-                id: util::new_id(),
-                name,
-                template_id: tpl.id.clone(),
-                template_name: tpl.name.clone(),
-                param_values: values,
-                resolved_values: None,
-                resolved_prompt: None,
-                state: JobState::Pending,
-                result: None,
-                failure_kind: None,
-                prompt_id: None,
-                client_id: None,
-                attempt: 0,
-                max_retry,
-                priority: req.priority.unwrap_or(0),
-                error_message: None,
-                outputs: None,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                started_at: None,
-                finished_at: None,
-                duration_ms: None,
-                deleted_at: None,
-            }
+        .zip(names)
+        .map(|(values, name)| Job {
+            id: util::new_id(),
+            name,
+            template_id: tpl.id.clone(),
+            template_name: tpl.name.clone(),
+            param_values: values,
+            resolved_values: None,
+            resolved_prompt: None,
+            state: JobState::Pending,
+            result: None,
+            failure_kind: None,
+            prompt_id: None,
+            client_id: None,
+            attempt: 0,
+            max_retry,
+            priority: req.priority.unwrap_or(0),
+            error_message: None,
+            outputs: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            started_at: None,
+            finished_at: None,
+            duration_ms: None,
+            deleted_at: None,
         })
         .collect())
 }
@@ -505,8 +597,85 @@ mod tests {
     fn name_pattern_pads_index() {
         let mut values = ParamValues::new();
         values.insert("p1".into(), Value::from("C:/tmp/clip.mp4"));
-        let name = format_name("{template} #{index:04d} {p1.stem}", &tpl(), &values, 7);
+        let name = format_name("{template} #{index:04d} {p1.stem}", &tpl(), &values, 7, "");
         assert_eq!(name, "MyFlow #0007 clip");
+    }
+
+    #[test]
+    fn suffix_uses_file_names() {
+        let param = |id: &str, ty: &str, order: i32| -> ParamDef {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "pointer": "", "label": id, "type": ty, "order": order
+            }))
+            .unwrap()
+        };
+        let mut t = tpl();
+        t.parameters = vec![
+            param("out", "dirPath", 0),
+            param("audio", "filePath", 2),
+            param("video", "filePath", 1),
+            param("seed", "seed", 3),
+        ];
+        let axis = |id: &str, values: &[&str]| BatchAxis {
+            parameter_id: id.into(),
+            source: AxisSource::List {
+                values: values.iter().map(|v| Value::from(*v)).collect(),
+            },
+        };
+        let names = |base: &[(&str, &str)], axes: Vec<BatchAxis>, limit: usize| {
+            let req = BatchRequest {
+                template_id: "t1".into(),
+                base_values: base
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), Value::from(*v)))
+                    .collect(),
+                axes,
+                name_pattern: None,
+                max_retry: None,
+                priority: None,
+            };
+            let (sets, _) = build_value_sets(&req, &t).unwrap();
+            job_names(DEFAULT_NAME_PATTERN, &t, &req.axes, &sets, limit)
+        };
+        let video = || axis("video", &[r"V:\in\a.mkv", "V:/in/b.mkv"]);
+
+        assert_eq!(
+            names(
+                &[("out", r"D:\out\"), ("audio", r"D:\bgm.wav")],
+                vec![video()],
+                9
+            ),
+            ["MyFlow a.mkv", "MyFlow b.mkv"],
+            "軸でないパスは全ジョブで同じなので使わない"
+        );
+        assert_eq!(
+            names(&[], vec![axis("audio", &["x.wav"]), video()], 9),
+            ["MyFlow a.mkv + x.wav", "MyFlow b.mkv + x.wav"],
+            "複数あればパラメータの並び順につなぐ"
+        );
+        assert_eq!(
+            names(&[], vec![video(), axis("seed", &["1", "2"])], 3),
+            ["MyFlow a.mkv #01", "MyFlow a.mkv #02", "MyFlow b.mkv #01"],
+            "同じ名前になるものだけ番号を足す"
+        );
+        assert_eq!(
+            names(
+                &[],
+                vec![axis("video", &["p/a.mkv", "q/a.mkv", "q/b.mkv"])],
+                1
+            ),
+            ["MyFlow a.mkv #01"],
+            "表示しない分との重なりも見る"
+        );
+        assert_eq!(
+            names(&[("out", r"D:\out\")], vec![axis("seed", &["1"])], 9),
+            ["MyFlow out"]
+        );
+        assert_eq!(
+            names(&[("video", "")], vec![axis("seed", &["1", "2"])], 9),
+            ["MyFlow #0001", "MyFlow #0002"],
+            "パスが無ければ連番"
+        );
     }
 
     #[test]

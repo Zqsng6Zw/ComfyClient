@@ -25,7 +25,7 @@ export default function BatchDialog({ templateId, onClose, onCreated }: Props) {
   const [tpl, setTpl] = useState<JobTemplate | null>(null);
   const [baseValues, setBaseValues] = useState<ParamValues>({});
   const [axes, setAxes] = useState<BatchAxis[]>([]);
-  const [namePattern, setNamePattern] = useState("{template} #{index:04d}");
+  const [namePattern, setNamePattern] = useState("{template} {suffix}");
   const [preview, setPreview] = useState<BatchPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -40,7 +40,7 @@ export default function BatchDialog({ templateId, onClose, onCreated }: Props) {
           if (p.default !== undefined && p.default !== null) init[p.id] = p.default;
         }
         setBaseValues(init);
-        setNamePattern(`${t.name} #{index:04d}`);
+        setNamePattern(`${t.name} {suffix}`);
       })
       .catch((e) => toast.error(api.errText(e)));
   }, [templateId, toast]);
@@ -186,7 +186,9 @@ export default function BatchDialog({ templateId, onClose, onCreated }: Props) {
               onChange={(e) => setNamePattern(e.target.value)}
             />
             <div className="hint">
-              {"{template} {index} {index:04d} {date} {パラメータID} {パラメータID.stem}"}
+              {"{template} {suffix} {index} {index:04d} {date} {パラメータID} {パラメータID.stem}"}
+              <br />
+              {"{suffix} はパスのファイル名です。パスが無ければ #0001 形式の連番になります"}
             </div>
           </div>
 

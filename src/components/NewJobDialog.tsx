@@ -2,8 +2,12 @@ import { useEffect, useState } from "react";
 import * as api from "../api";
 import Modal from "./Modal";
 import ParamForm from "./ParamForm";
+import { autoJobName } from "../format";
 import { useToast } from "./Toasts";
 import type { JobTemplate, ParamValues } from "../types";
+
+/** 「作成後も閉じない」を次に開いたときも引き継ぐための保存先 */
+const KEEP_OPEN_KEY = "newJob.keepOpen";
 
 interface Props {
   templateId: string;
@@ -15,9 +19,11 @@ export default function NewJobDialog({ templateId, onClose, onCreated }: Props) 
   const toast = useToast();
   const [tpl, setTpl] = useState<JobTemplate | null>(null);
   const [values, setValues] = useState<ParamValues>({});
-  const [name, setName] = useState("");
+  /** 入力した名前。`null` ならパラメータから自動で付ける */
+  const [typedName, setTypedName] = useState<string | null>(null);
   const [count, setCount] = useState(1);
   const [busy, setBusy] = useState(false);
+  const [keepOpen, setKeepOpen] = useState(() => localStorage.getItem(KEEP_OPEN_KEY) === "1");
 
   useEffect(() => {
     api
@@ -29,13 +35,15 @@ export default function NewJobDialog({ templateId, onClose, onCreated }: Props) 
           if (p.default !== undefined && p.default !== null) init[p.id] = p.default;
         }
         setValues(init);
-        setName(t.name);
       })
       .catch((e) => toast.error(api.errText(e)));
   }, [templateId, toast]);
 
+  const autoName = tpl ? autoJobName(tpl, values) : "";
+
   const create = async () => {
     if (!tpl) return;
+    const name = typedName?.trim() || autoName;
     setBusy(true);
     try {
       for (let i = 0; i < count; i++) {
@@ -47,7 +55,7 @@ export default function NewJobDialog({ templateId, onClose, onCreated }: Props) 
       }
       toast.success(`${count} 件のジョブを作成しました`);
       onCreated();
-      onClose();
+      if (!keepOpen) onClose();
     } catch (e) {
       toast.error(api.errText(e));
     } finally {
@@ -65,7 +73,19 @@ export default function NewJobDialog({ templateId, onClose, onCreated }: Props) 
           <button className="primary" onClick={create} disabled={busy || !tpl}>
             作成
           </button>
-          <button onClick={onClose}>キャンセル</button>
+          <button onClick={onClose}>{keepOpen ? "閉じる" : "キャンセル"}</button>
+          <span className="spacer" />
+          <label className="row" style={{ cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={keepOpen}
+              onChange={(e) => {
+                setKeepOpen(e.target.checked);
+                localStorage.setItem(KEEP_OPEN_KEY, e.target.checked ? "1" : "0");
+              }}
+            />
+            <span>作成後も閉じない</span>
+          </label>
         </>
       }
     >
@@ -76,7 +96,14 @@ export default function NewJobDialog({ templateId, onClose, onCreated }: Props) 
           <div style={{ display: "flex", gap: 10 }}>
             <div className="field" style={{ flex: 1 }}>
               <label>ジョブ名</label>
-              <input type="text" value={name} onChange={(e) => setName(e.target.value)} />
+              <input
+                type="text"
+                value={typedName ?? autoName}
+                placeholder={autoName}
+                onChange={(e) => setTypedName(e.target.value)}
+                // 空にしたら自動の名前に戻す
+                onBlur={() => !typedName?.trim() && setTypedName(null)}
+              />
             </div>
             <div className="field" style={{ width: 90 }}>
               <label>件数</label>

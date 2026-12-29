@@ -1,4 +1,12 @@
-import type { FailureKind, Job, JobState, SeedValue } from "./types";
+import type {
+  FailureKind,
+  Job,
+  JobState,
+  JobTemplate,
+  ParamType,
+  ParamValues,
+  SeedValue,
+} from "./types";
 
 export function stateLabel(job: Job): string {
   switch (job.state) {
@@ -108,6 +116,23 @@ export function valueToDisplay(v: unknown): string {
 export function baseName(p: string): string {
   const s = p.replace(/\\/g, "/");
   return s.slice(s.lastIndexOf("/") + 1);
+}
+
+/**
+ * 名前を入力しなかったジョブの名前。パスの値があればファイル名を付ける (SPEC §9.2)。
+ * バッチ生成の `{suffix}` と同じく、ファイルが無いときだけフォルダを使う。
+ */
+export function autoJobName(tpl: JobTemplate, values: ParamValues): string {
+  const names = (types: ParamType[]) =>
+    tpl.parameters
+      .filter((p) => types.includes(p.type))
+      .sort((a, b) => a.order - b.order)
+      .map((p) => values[p.id] ?? p.default)
+      .map((v) => (typeof v === "string" ? baseName(v.trim().replace(/[\\/]+$/, "")) : ""))
+      .filter(Boolean)
+      .join(" + ");
+  const suffix = names(["filePath", "comfyInputFile"]) || names(["dirPath"]);
+  return suffix ? `${tpl.name} ${suffix}` : tpl.name;
 }
 
 /**
